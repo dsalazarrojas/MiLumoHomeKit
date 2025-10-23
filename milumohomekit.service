@@ -1,0 +1,18 @@
+[Unit]
+Description=MiLumoHomeKit Bridge (Hue + Alexa)
+After=network.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/MiLumoHomeKit
+ExecStart=/home/pi/.local/bin/uv run main.py --api-port 8081
+Restart=always
+RestartSec=10
+Environment=UV_LINK_MODE=copy
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=PULSE_RUNTIME_PATH=/run/user/1000/pulse
+Environment=PIPEWIRE_RUNTIME_DIR=/run/user/1000
+
+[Install]
+WantedBy=multi-user.target
