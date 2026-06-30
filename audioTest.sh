@@ -135,6 +135,34 @@ if [ -d "$MEDIA_DIR" ]; then
         print_success "Angel OFF playback completed"
     fi
     
+    # Fast playback test using ffmpeg -> aplay (optimized 8kHz WAV)
+    if command -v ffmpeg &>/dev/null && command -v aplay &>/dev/null; then
+        print_step "Test 2b: Fast aplay WAV conversion/playback test (ffmpeg + aplay)"
+        SR=8000
+        TESTFILE=$(find "$MEDIA_DIR" -type f \( -iname "*.mp3" -o -iname "*.m4a" -o -iname "*.wav" \) | head -n 1 || true)
+        if [ -n "$TESTFILE" ]; then
+            BASENAME=$(basename "$TESTFILE")
+            WAV_PATH="${TESTFILE%.*}.${SR}hz.wav"
+            echo "Converting $BASENAME -> $(basename "$WAV_PATH") using ffmpeg..."
+            ffmpeg -y -i "$TESTFILE" -ar $SR -ac 1 -acodec pcm_s16le "$WAV_PATH" &>/dev/null || true
+            if [ -f "$WAV_PATH" ]; then
+                echo "Playing optimized WAV with aplay (should be fast)..."
+                if [ -n "$ALSA_DEVICE" ]; then
+                    aplay -q -f S16_LE -r $SR -c 1 -D "$ALSA_DEVICE" "$WAV_PATH" &>/dev/null || true
+                else
+                    aplay -q -f S16_LE -r $SR -c 1 "$WAV_PATH" &>/dev/null || true
+                fi
+                print_success "aplay WAV playback completed"
+            else
+                print_warning "Optimized WAV not created; skipping aplay test"
+            fi
+        else
+            print_warning "No media files found to test ffmpeg+aplay conversion"
+        fi
+    else
+        print_warning "ffmpeg or aplay not available; skipping fast aplay WAV test"
+    fi
+    
 else
     print_warning "Media directory not found: $MEDIA_DIR"
 fi

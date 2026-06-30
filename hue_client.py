@@ -49,9 +49,25 @@ class HueClient:
         self.username = username
         self.config_file = config_file
         self.base_url = None
+        self._explicit_bridge_ip = bridge_ip
+        self._explicit_username = username
         
         # Load existing configuration
         self._load_config()
+
+        # If a saved IP is stale after a Wi-Fi/router change, fall back to discovery.
+        if self.bridge_ip and self.username:
+            self.base_url = f"http://{self.bridge_ip}/api/{self.username}"
+            if not self.test_connection():
+                if self._explicit_bridge_ip:
+                    raise HueDiscoveryError(
+                        f"Provided Hue Bridge IP {self.bridge_ip} is not reachable"
+                    )
+                logger.warning(
+                    f"Saved Hue Bridge IP {self.bridge_ip} is not reachable, attempting rediscovery"
+                )
+                self.bridge_ip = None
+                self.base_url = None
         
         # Discover bridge if needed
         if not self.bridge_ip:
@@ -73,8 +89,10 @@ class HueClient:
         try:
             with open(self.config_file, "r") as f:
                 config = json.load(f)
-                self.bridge_ip = config.get("bridge_ip")
-                self.username = config.get("username")
+                if not self.bridge_ip:
+                    self.bridge_ip = config.get("bridge_ip")
+                if not self.username:
+                    self.username = config.get("username")
                 logger.debug(f"Loaded config from {self.config_file}")
         except (FileNotFoundError, json.JSONDecodeError) as e:
             logger.debug(f"Could not load config from {self.config_file}: {e}")

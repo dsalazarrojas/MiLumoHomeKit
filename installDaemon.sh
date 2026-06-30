@@ -70,8 +70,9 @@ echo
 
 # Step 2: Install system dependencies
 print_step "Installing system dependencies..."
-sudo apt install -y libavahi-compat-libdnssd-dev python3-dev git mpv pulseaudio pulseaudio-utils
-print_success "System dependencies installed"
+# Ensure ffmpeg (for conversion) and alsa-utils (aplay) are present along with mpv/pulseaudio
+sudo apt install -y libavahi-compat-libdnssd-dev python3-dev git mpv pulseaudio pulseaudio-utils ffmpeg alsa-utils
+print_success "System dependencies installed (including ffmpeg and alsa-utils)"
 echo
 
 # Step 2.5: Verify audio system
@@ -155,6 +156,7 @@ Type=simple
 User=$CURRENT_USER
 Group=$CURRENT_USER
 WorkingDirectory=$INSTALL_DIR
+EnvironmentFile=-$INSTALL_DIR/config/milumo.env
 ExecStart=$HOME/.local/bin/uv run main.py --api-port 8081
 Restart=always
 RestartSec=10

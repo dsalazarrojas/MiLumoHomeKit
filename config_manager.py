@@ -212,28 +212,54 @@ class ConfigManager:
             if not isinstance(device, dict):
                 raise ValueError(f"Device {i} must be a dictionary")
             
-            device_required_fields = ['name', 'type', 'commands']
+            device_required_fields = ['name', 'type']
             for field in device_required_fields:
                 if field not in device:
                     raise ValueError(f"Device {i} missing required field: {field}")
             
-            if not isinstance(device['commands'], dict):
-                raise ValueError(f"Device {i} commands must be a dictionary")
+            device_type = str(device['type']).strip().lower()
+            commands = device.get('commands', {})
+            members = device.get('members', [])
+            
+            if device_type != 'group':
+                if 'commands' not in device:
+                    raise ValueError(f"Device {i} missing required field: commands")
+                if not isinstance(commands, dict):
+                    raise ValueError(f"Device {i} commands must be a dictionary")
+                if not commands:
+                    raise ValueError(f"Device {i} must have at least one command")
+            else:
+                if commands and not isinstance(commands, dict):
+                    raise ValueError(f"Group device {i} commands must be a dictionary if provided")
+                if members and not isinstance(members, list):
+                    raise ValueError(f"Group device {i} members must be a list when provided")
+                if isinstance(members, list):
+                    for member in members:
+                        if isinstance(member, str):
+                            continue
+                        if isinstance(member, dict):
+                            if 'id' not in member and 'name' not in member:
+                                raise ValueError(f"Group device {i} member dict must include 'id' or 'name'")
+                            continue
+                        raise ValueError(f"Group device {i} member entries must be strings or dictionaries")
             
             # Validate command values (can be string for MP3 or dict for URL)
-            for cmd_name, cmd_value in device['commands'].items():
-                if isinstance(cmd_value, str):
-                    # MP3 file command - no additional validation needed
-                    continue
-                elif isinstance(cmd_value, dict):
-                    # URL command - validate structure
-                    if cmd_value.get('type') == 'url':
-                        if 'url' not in cmd_value or not isinstance(cmd_value['url'], str):
-                            raise ValueError(f"Device {i} URL command '{cmd_name}' must have 'url' field with string value")
+            if isinstance(commands, dict):
+                for cmd_name, cmd_value in commands.items():
+                    if isinstance(cmd_value, str):
+                        # MP3 file command - no additional validation needed
+                        continue
+                    elif isinstance(cmd_value, dict):
+                        # URL command - validate structure
+                        if cmd_value.get('type') == 'url':
+                            if 'url' not in cmd_value or not isinstance(cmd_value['url'], str):
+                                raise ValueError(f"Device {i} URL command '{cmd_name}' must have 'url' field with string value")
+                        elif cmd_value.get('type') == 'alexa_trigger':
+                            continue
+                        else:
+                            raise ValueError(f"Device {i} command '{cmd_name}' has unsupported type: {cmd_value.get('type')}")
                     else:
-                        raise ValueError(f"Device {i} command '{cmd_name}' has unsupported type: {cmd_value.get('type')}")
-                else:
-                    raise ValueError(f"Device {i} command '{cmd_name}' must be a string (MP3 file) or dict (URL command)")
+                        raise ValueError(f"Device {i} command '{cmd_name}' must be a string (MP3 file) or dict (URL command)")
             
             # Validate device name is unique
             device_names = [d.get('name') for d in config['alexa_devices']]

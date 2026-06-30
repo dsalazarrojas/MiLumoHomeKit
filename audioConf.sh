@@ -50,7 +50,11 @@ detect_and_configure_audio() {
         print_success "USB audio sink detected: $USB_AUDIO_SINK"
         pactl set-default-sink "$USB_AUDIO_SINK"
         pactl set-sink-volume "$USB_AUDIO_SINK" 100%
+        # Export a reasonable ALSA device name for scripts that use aplay
+        # Users may want to override this in their environment or config
+        export ALSA_DEVICE="${ALSA_DEVICE:-plughw:1,0}"
         print_success "Configured USB audio as default audio device (100% volume)"
+        echo "Exported ALSA_DEVICE=$ALSA_DEVICE (override with ALSA_DEVICE env var if necessary)"
         return 0
     else
         print_error "No supported audio devices found (neither Bluetooth Jabra nor USB audio)"

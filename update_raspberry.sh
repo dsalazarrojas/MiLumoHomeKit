@@ -115,8 +115,23 @@ fi
 
 print_success "Connected to Raspberry Pi successfully"
 
-# Create backup of current files on Raspberry Pi
-print_status "Creating backup of current files on Raspberry Pi..."
+# First, run the configuration/media backup script on the Raspberry Pi (if present)
+print_status "Running remote configuration/media backup using backup_configs.sh (if available)..."
+
+# Copy backup script to remote and run it to ensure configs and media (mp3s) are saved
+if sshpass -p "$RASPBERRY_PASSWORD" scp ./backup_configs.sh "$RASPBERRY_USER@$RASPBERRY_HOST:$REMOTE_DIR/"; then
+    print_status "backup_configs.sh copied to remote"
+    if sshpass -p "$RASPBERRY_PASSWORD" ssh "$RASPBERRY_USER@$RASPBERRY_HOST" "cd $REMOTE_DIR && chmod +x backup_configs.sh && ./backup_configs.sh"; then
+        print_success "Remote configuration/media backup completed"
+    else
+        print_warning "Remote backup script ran but returned a non-zero exit code or produced warnings"
+    fi
+else
+    print_warning "Could not copy backup_configs.sh to remote. Falling back to file-level backup only."
+fi
+
+# Create backup of current program files on Raspberry Pi (existing behavior)
+print_status "Creating backup of current program files on Raspberry Pi..."
 timestamp=$(date +%Y%m%d_%H%M%S)
 backup_cmd="mkdir -p $REMOTE_DIR/backups/backup_$timestamp && "
 
@@ -132,6 +147,14 @@ if ! sshpass -p "$RASPBERRY_PASSWORD" ssh "$RASPBERRY_USER@$RASPBERRY_HOST" "$ba
 fi
 
 print_success "Backup created at $REMOTE_DIR/backups/backup_$timestamp"
+
+print_status "Ensuring required system packages are installed on Raspberry Pi (ffmpeg, alsa-utils, mpv, pulseaudio)"
+install_packages_cmd="sudo apt update -y && sudo apt install -y ffmpeg alsa-utils mpv pulseaudio pulseaudio-utils || true"
+if sshpass -p "$RASPBERRY_PASSWORD" ssh "$RASPBERRY_USER@$RASPBERRY_HOST" "$install_packages_cmd"; then
+    print_success "Required system packages ensured on Raspberry Pi"
+else
+    print_warning "Could not ensure system packages on Raspberry Pi (you may need to run apt manually)"
+fi
 
 # Stop the service before updating
 print_status "Stopping MiLumoHomeKit service..."

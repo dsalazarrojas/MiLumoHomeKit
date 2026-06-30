@@ -434,15 +434,16 @@ class MiLumoHomeKitBridge:
         Returns:
             True if successful, False otherwise
         """
-        if self.test_mode == 'hue' or not self.alexa_device_manager:
-            logger.info("Skipping REST API server initialization (Hue-only mode or no Alexa manager)")
+        if not self.alexa_device_manager and not self.hue_client:
+            logger.info("Skipping REST API server initialization (no device managers available)")
             return True
-            
+        
         try:
             logger.info(f"Initializing REST API server on port {self.api_port}...")
             
             self.rest_api_server = RestAPIServer(
                 alexa_device_manager=self.alexa_device_manager,
+                hue_client=self.hue_client,
                 port=self.api_port,
                 host='0.0.0.0'
             )

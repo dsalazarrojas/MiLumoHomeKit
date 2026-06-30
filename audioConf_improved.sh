@@ -119,7 +119,10 @@ detect_and_configure_audio() {
         pactl set-default-sink "$USB_AUDIO_SINK"
         pactl set-sink-volume "$USB_AUDIO_SINK" 100%
         echo "$USB_AUDIO_SINK" > "$cache_file"
+        # Export a reasonable ALSA device name for scripts that use aplay
+        export ALSA_DEVICE="${ALSA_DEVICE:-plughw:1,0}"
         print_success "Configured USB audio as default audio device (100% volume)"
+        log_message "INFO" "Exported ALSA_DEVICE=$ALSA_DEVICE"
         return 0
     fi
     

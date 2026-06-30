@@ -6,6 +6,7 @@ After=network.target
 Type=simple
 User=pi
 WorkingDirectory=/home/pi/MiLumoHomeKit
+EnvironmentFile=-/home/pi/MiLumoHomeKit/config/milumo.env
 ExecStart=/home/pi/.local/bin/uv run main.py --api-port 8081
 Restart=always
 RestartSec=10

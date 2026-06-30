@@ -3404,9 +3404,9 @@ Manages Alexa-controlled devices and their voice commands.
 
 import os
 import logging
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Union, Set, Tuple
 from pathlib import Path
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 import threading
 import time
 
@@ -3416,11 +3416,53 @@ from mp3_player import MP3Player, create_mp3_player
 logger = logging.getLogger(__name__)
 
 @dataclass
+class GroupMember:
+    """Represents a member of a group device."""
+    kind: str
+    id: str
+
+    @classmethod
+    def from_raw(cls, raw: Union[str, Dict[str, Any], 'GroupMember']) -> Optional['GroupMember']:
+        if isinstance(raw, GroupMember):
+            return raw
+        if isinstance(raw, str):
+            normalized = raw.strip()
+            if not normalized:
+                return None
+            return cls(kind='rest', id=normalized)
+        if isinstance(raw, dict):
+            kind = str(raw.get('kind', 'rest')).strip().lower() or 'rest'
+            identifier = raw.get('id') or raw.get('name')
+            if not identifier:
+                logger.warning(f"Group member entry missing identifier: {raw}")
+                return None
+            identifier = str(identifier).strip()
+            if not identifier:
+                logger.warning(f"Group member entry has empty identifier: {raw}")
+                return None
+            return cls(kind=kind, id=identifier)
+        logger.warning(f"Unsupported group member entry type: {raw!r}")
+        return None
+
+    @classmethod
+    def parse_list(cls, raw_members: Optional[List[Any]]) -> List['GroupMember']:
+        if not raw_members:
+            return []
+        normalized: List[GroupMember] = []
+        for entry in raw_members:
+            member = cls.from_raw(entry)
+            if member:
+                normalized.append(member)
+        return normalized
+
+
+@dataclass
 class AlexaDevice:
     """Represents an Alexa-controlled device."""
     name: str
     type: str
-    commands: Dict[str, str]
+    commands: Dict[str, Union[str, Dict[str, Any]]] = field(default_factory=dict)
+    members: List[GroupMember] = field(default_factory=list)
     
     def __post_init__(self):
         """Validate device data after initialization."""
@@ -3430,14 +3472,31 @@ class AlexaDevice:
         if not self.type:
             raise ValueError("Device type cannot be empty")
         
+        self.type = self.type.strip().lower()
+        
+        if self.commands is None:
+            self.commands = {}
         if not isinstance(self.commands, dict):
             raise ValueError("Commands must be a dictionary")
         
-        if not self.commands:
+        if self.members is None:
+            self.members = []
+        if not isinstance(self.members, list):
+            raise ValueError("Members must be a list")
+        
+        cleaned_members: List[GroupMember] = []
+        for member in self.members:
+            parsed = GroupMember.from_raw(member)
+            if parsed and parsed.id != self.name:
+                cleaned_members.append(parsed)
+            elif parsed and parsed.id == self.name:
+                logger.warning(f"Group '{self.name}' references itself; skipping member.")
+        self.members = cleaned_members
+        
+        if not self.is_group() and not self.commands:
             raise ValueError("Device must have at least one command")
         
-        # Validate common commands exist
-        valid_types = ['light', 'switch', 'tv', 'fan', 'outlet']
+        valid_types = ['light', 'switch', 'tv', 'fan', 'outlet', 'group']
         if self.type not in valid_types:
             logger.warning(f"Device type '{self.type}' not in standard types: {valid_types}")
     
@@ -3447,11 +3506,30 @@ class AlexaDevice:
     
     def get_mp3_file(self, command: str) -> Optional[str]:
         """Get the MP3 file for a command."""
-        return self.commands.get(command)
+        cmd_value = self.commands.get(command)
+        if isinstance(cmd_value, str):
+            return cmd_value
+        return None
+    
+    def get_command_url(self, command: str) -> Optional[str]:
+        """Get the URL for a command."""
+        cmd_value = self.commands.get(command)
+        if isinstance(cmd_value, dict) and cmd_value.get('type') == 'url':
+            return cmd_value.get('url')
+        return None
+    
+    def is_url_command(self, command: str) -> bool:
+        """Check if a command is a URL command."""
+        cmd_value = self.commands.get(command)
+        return isinstance(cmd_value, dict) and cmd_value.get('type') == 'url'
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
         return asdict(self)
+    
+    def is_group(self) -> bool:
+        """Determine if this device represents a group."""
+        return self.type == 'group'
 
 class AlexaDeviceManager:
     """Manages Alexa devices and command execution."""
@@ -3522,10 +3600,13 @@ class AlexaDeviceManager:
             alexa_devices = config.get('alexa_devices', [])
             for device_data in alexa_devices:
                 try:
+                    raw_members = device_data.get('members', [])
+                    members = GroupMember.parse_list(raw_members)
                     device = AlexaDevice(
                         name=device_data['name'],
                         type=device_data['type'],
-                        commands=device_data['commands']
+                        commands=device_data.get('commands', {}),
+                        members=members
                     )
                     self.devices[device.name] = device
                     logger.debug(f"Loaded device: {device.name} ({device.type})")
@@ -3581,14 +3662,21 @@ class AlexaDeviceManager:
         with self._lock:
             return self.devices.get(name)
     
-    def add_device(self, name: str, device_type: str, commands: Dict[str, str]) -> bool:
+    def add_device(
+        self,
+        name: str,
+        device_type: str,
+        commands: Optional[Dict[str, Union[str, Dict[str, Any]]]] = None,
+        members: Optional[List[Any]] = None
+    ) -> bool:
         """
         Add a new Alexa device.
         
         Args:
             name: Device name
             device_type: Device type (light, switch, tv, etc.)
-            commands: Dictionary mapping command names to MP3 files
+            commands: Dictionary mapping command names to MP3 files or URL objects
+            members: Optional list of member device names (for groups)
             
         Returns:
             True if added successfully, False otherwise
@@ -3601,14 +3689,22 @@ class AlexaDeviceManager:
                     return False
                 
                 # Create and validate device
-                device = AlexaDevice(name=name, type=device_type, commands=commands)
+                normalized_members = GroupMember.parse_list(members)
+                device = AlexaDevice(
+                    name=name,
+                    type=device_type,
+                    commands=commands or {},
+                    members=normalized_members
+                )
                 
                 # Validate MP3 files exist
                 missing_files = []
-                for command, mp3_file in commands.items():
-                    mp3_path = self.mp3_directory / mp3_file
-                    if not mp3_path.exists():
-                        missing_files.append(mp3_file)
+                if commands:
+                    for command, cmd_value in commands.items():
+                        if isinstance(cmd_value, str):
+                            mp3_path = self.mp3_directory / cmd_value
+                            if not mp3_path.exists():
+                                missing_files.append(cmd_value)
                 
                 if missing_files:
                     logger.warning(f"MP3 files not found for device '{name}': {missing_files}")
@@ -3627,8 +3723,13 @@ class AlexaDeviceManager:
             logger.error(f"Error adding device '{name}': {e}")
             return False
     
-    def update_device(self, name: str, device_type: str = None, 
-                     commands: Dict[str, str] = None) -> bool:
+    def update_device(
+        self,
+        name: str,
+        device_type: Optional[str] = None,
+        commands: Optional[Dict[str, Union[str, Dict[str, Any]]]] = None,
+        members: Optional[List[Any]] = None
+    ) -> bool:
         """
         Update an existing Alexa device.
         
@@ -3636,6 +3737,7 @@ class AlexaDeviceManager:
             name: Device name
             device_type: New device type (optional)
             commands: New commands dictionary (optional)
+            members: New members list (optional)
             
         Returns:
             True if updated successfully, False otherwise
@@ -3654,7 +3756,10 @@ class AlexaDeviceManager:
                     device.type = device_type
                 
                 if commands is not None:
-                    device.commands = commands
+                    device.commands = commands or {}
+                
+                if members is not None:
+                    device.members = GroupMember.parse_list(members)
                 
                 # Re-validate device
                 device.__post_init__()
@@ -5152,16 +5257,21 @@ class RestAPIServer:
                     raise BadRequest("JSON data required")
                 
                 # Validate required fields
-                required_fields = ['name', 'type', 'commands']
+                required_fields = ['name', 'type']
                 for field in required_fields:
                     if field not in data:
                         raise BadRequest(f"Missing required field: {field}")
+                
+                device_type = str(data.get('type', '')).strip().lower()
+                if device_type != 'group' and 'commands' not in data:
+                    raise BadRequest("Missing required field: commands")
                 
                 # Add device
                 success = self.alexa_device_manager.add_device(
                     name=data['name'],
                     device_type=data['type'],
-                    commands=data['commands']
+                    commands=data.get('commands'),
+                    members=data.get('members')
                 )
                 
                 if success:
@@ -5199,7 +5309,8 @@ class RestAPIServer:
                 success = self.alexa_device_manager.update_device(
                     name=device_name,
                     device_type=data.get('type'),
-                    commands=data.get('commands')
+                    commands=data.get('commands'),
+                    members=data.get('members')
                 )
                 
                 if success:

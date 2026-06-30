@@ -1,0 +1,1282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MiLumo Control Panel</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f4f6fb;
+      --fg: #1f2933;
+      --card-bg: #ffffff;
+      --card-border: #dde3ed;
+      --muted: #52606d;
+      --accent: #2563eb;
+      --accent-dark: #1d4ed8;
+      --success-bg: #dcfce7;
+      --success-fg: #166534;
+      --error-bg: #fee2e2;
+      --error-fg: #b91c1c;
+      --warn-bg: #fef3c7;
+      --warn-fg: #b45309;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f172a;
+        --fg: #e2e8f0;
+        --card-bg: #111c34;
+        --card-border: #1e293b;
+        --muted: #94a3b8;
+        --success-bg: #064e3b;
+        --success-fg: #bbf7d0;
+        --error-bg: #7f1d1d;
+        --error-fg: #fecdd3;
+        --warn-bg: #78350f;
+        --warn-fg: #fde68a;
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      min-height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+    }
+
+    .top-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0.75rem 1.25rem;
+      background: rgba(15, 23, 42, 0.92);
+      color: #f8fafc;
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      backdrop-filter: blur(6px);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+    }
+
+    .connection {
+      display: flex;
+      align-items: center;
+      gap: 0.4rem;
+      font-size: 0.85rem;
+      opacity: 0.85;
+    }
+
+    .status-dot {
+      width: 0.65rem;
+      height: 0.65rem;
+      border-radius: 999px;
+      background: #facc15;
+      box-shadow: 0 0 0 2px rgba(250, 204, 21, 0.25);
+    }
+
+    .status-dot.connected {
+      background: #22c55e;
+      box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.25);
+    }
+
+    .status-dot.error {
+      background: #ef4444;
+      box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.25);
+    }
+
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    main {
+      padding: 1.5rem clamp(1rem, 3vw, 2.5rem);
+      display: flex;
+      flex-direction: column;
+      gap: 1.5rem;
+    }
+
+    .status-banner {
+      padding: 0.85rem 1rem;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      font-size: 0.95rem;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .status-banner.info {
+      background: rgba(37, 99, 235, 0.08);
+      border-color: rgba(37, 99, 235, 0.18);
+    }
+
+    .status-banner.success {
+      background: var(--success-bg);
+      color: var(--success-fg);
+      border-color: rgba(34, 197, 94, 0.2);
+    }
+
+    .status-banner.error {
+      background: var(--error-bg);
+      color: var(--error-fg);
+      border-color: rgba(239, 68, 68, 0.25);
+    }
+
+    .status-banner.warning {
+      background: var(--warn-bg);
+      color: var(--warn-fg);
+      border-color: rgba(234, 179, 8, 0.3);
+    }
+
+    .card {
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      border-radius: 14px;
+      padding: 1.25rem;
+      box-shadow: 0 12px 30px rgba(15, 23, 42, 0.08);
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+    }
+
+    .card-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.8rem;
+    }
+
+    .card-header h2 {
+      margin: 0;
+      font-size: 1.1rem;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+    }
+
+    .card-actions {
+      display: inline-flex;
+      gap: 0.5rem;
+      align-items: center;
+    }
+
+    .muted {
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+
+    .device-grid {
+      display: grid;
+      gap: 1rem;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    }
+
+    .device-card {
+      border: 1px solid var(--card-border);
+      border-radius: 12px;
+      padding: 1rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.8rem;
+      background: rgba(148, 163, 184, 0.05);
+    }
+
+    .device-card.offline {
+      opacity: 0.6;
+      border-style: dashed;
+    }
+
+    .device-card.offline h3 {
+      color: var(--muted);
+    }
+
+    .device-card h3 {
+      margin: 0;
+      font-size: 1.05rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .device-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+    }
+
+    .device-meta .badge {
+      align-self: flex-start;
+    }
+
+    .badge {
+      font-size: 0.75rem;
+      padding: 0.15rem 0.5rem;
+      border-radius: 999px;
+      background: rgba(37, 99, 235, 0.15);
+      color: rgba(37, 99, 235, 0.95);
+      letter-spacing: 0.02em;
+    }
+
+    .badge.hue-on {
+      background: var(--success-bg);
+      color: var(--success-fg);
+    }
+
+    .badge.hue-off {
+      background: rgba(100, 116, 139, 0.2);
+      color: var(--muted);
+    }
+
+    .badge.hue-unreachable {
+      background: var(--warn-bg);
+      color: var(--warn-fg);
+    }
+
+    .command-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.6rem;
+    }
+
+    .command-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.8rem;
+      flex-wrap: wrap;
+    }
+
+    button {
+      border: none;
+      border-radius: 999px;
+      padding: 0.45rem 0.95rem;
+      font-size: 0.9rem;
+      font-weight: 500;
+      cursor: pointer;
+      background: var(--accent);
+      color: #f8fafc;
+      box-shadow: 0 6px 18px rgba(37, 99, 235, 0.25);
+      transition: transform 0.1s ease, box-shadow 0.1s ease, background 0.1s ease;
+    }
+
+    button:hover:not(:disabled) {
+      transform: translateY(-1px);
+      background: var(--accent-dark);
+      box-shadow: 0 10px 24px rgba(37, 99, 235, 0.28);
+    }
+
+    button:active:not(:disabled) {
+      transform: translateY(0);
+      box-shadow: 0 4px 12px rgba(37, 99, 235, 0.18);
+    }
+
+    button.secondary {
+      background: rgba(148, 163, 184, 0.18);
+      color: var(--fg);
+      box-shadow: none;
+    }
+
+    button.secondary:hover:not(:disabled) {
+      background: rgba(148, 163, 184, 0.28);
+    }
+
+    button.danger {
+      background: rgba(239, 68, 68, 0.88);
+      box-shadow: 0 6px 16px rgba(239, 68, 68, 0.25);
+    }
+
+    button.danger:hover:not(:disabled) {
+      background: rgba(220, 38, 38, 0.92);
+    }
+
+    button.secondary.active {
+      background: rgba(37, 99, 235, 0.22);
+      color: var(--accent-dark);
+      box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.4);
+    }
+
+    button:disabled {
+      opacity: 0.55;
+      cursor: wait;
+      transform: none;
+      box-shadow: none;
+    }
+
+    .favorite-toggle {
+      font-size: 0.75rem;
+      padding: 0.3rem 0.7rem;
+      background: rgba(148, 163, 184, 0.12);
+      color: var(--fg);
+      box-shadow: none;
+    }
+
+    .favorite-toggle.active {
+      background: rgba(37, 99, 235, 0.82);
+      color: #f8fafc;
+      box-shadow: 0 8px 20px rgba(37, 99, 235, 0.25);
+    }
+
+    .command-detail {
+      font-size: 0.78rem;
+      color: var(--muted);
+      word-break: break-all;
+    }
+
+    .device-card.favorite {
+      border-color: rgba(37, 99, 235, 0.45);
+      box-shadow: 0 12px 30px rgba(37, 99, 235, 0.18);
+      background: rgba(37, 99, 235, 0.08);
+    }
+
+    .mp3-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.6rem;
+    }
+
+    .mp3-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.8rem;
+      padding: 0.6rem 0.4rem;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.25);
+    }
+
+    .mp3-row:last-child {
+      border-bottom: none;
+    }
+
+    .mp3-actions {
+      display: inline-flex;
+      gap: 0.4rem;
+      flex-wrap: wrap;
+    }
+
+    .link {
+      text-decoration: none;
+      color: var(--accent);
+      font-weight: 500;
+      font-size: 0.9rem;
+    }
+
+    form.upload {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.6rem;
+      align-items: center;
+      padding-top: 0.8rem;
+      border-top: 1px solid rgba(148, 163, 184, 0.2);
+    }
+
+    .file-input {
+      padding: 0.45rem 0.8rem;
+      background: rgba(148, 163, 184, 0.15);
+      border-radius: 999px;
+      cursor: pointer;
+      color: var(--fg);
+      font-size: 0.9rem;
+    }
+
+    .file-input input {
+      display: none;
+    }
+
+    .footer {
+      margin: 0;
+      padding: 1.5rem 1rem 2rem;
+      text-align: center;
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 1.5rem;
+      right: 1.5rem;
+      padding: 0.75rem 1rem;
+      border-radius: 12px;
+      background: rgba(15, 23, 42, 0.9);
+      color: #e2e8f0;
+      font-size: 0.9rem;
+      max-width: 360px;
+      box-shadow: 0 15px 35px rgba(15, 23, 42, 0.35);
+      opacity: 0;
+      transform: translateY(12px);
+      pointer-events: none;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+    }
+
+    .toast.show {
+      opacity: 1;
+      transform: translateY(0);
+      pointer-events: auto;
+    }
+
+    .toast.success {
+      background: rgba(22, 163, 74, 0.92);
+    }
+
+    .toast.error {
+      background: rgba(220, 38, 38, 0.92);
+    }
+
+    .toast.info {
+      background: rgba(37, 99, 235, 0.92);
+    }
+
+    @media (max-width: 640px) {
+      .top-bar {
+        flex-direction: column;
+        gap: 0.75rem;
+        align-items: flex-start;
+      }
+      .top-actions {
+        width: 100%;
+        justify-content: flex-end;
+      }
+      .toast {
+        left: 50%;
+        right: initial;
+        transform: translate(-50%, 20px);
+      }
+      .toast.show {
+        transform: translate(-50%, 0);
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="top-bar">
+    <div class="brand">
+      <span>MiLumo Control Panel</span>
+      <div class="connection">
+        <span id="connection-dot" class="status-dot"></span>
+        <span id="connection-label">Connecting…</span>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button id="favorites-filter" class="secondary" type="button" aria-pressed="false">Show Favorites</button>
+      <button id="refresh-devices" class="secondary" type="button">Reload Devices</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="status-banner" class="status-banner info">
+      Connecting to MiLumo REST API…
+    </div>
+
+    <section class="card">
+      <div class="card-header">
+        <h2>MiLumo Devices</h2>
+        <div class="card-actions">
+          <span id="device-count" class="muted"></span>
+        </div>
+      </div>
+      <div id="device-list" class="device-grid">
+        <p class="muted">Loading devices…</p>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2>Hue Lights</h2>
+        <div class="card-actions">
+          <span id="hue-count" class="muted"></span>
+        </div>
+      </div>
+      <div id="hue-list" class="device-grid">
+        <p class="muted">Loading Hue lights…</p>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2>Audio Library</h2>
+        <div class="card-actions">
+          <button id="refresh-media" class="secondary" type="button">Reload List</button>
+        </div>
+      </div>
+      <div id="mp3-list" class="mp3-list">
+        <p class="muted">Loading media…</p>
+      </div>
+      <form id="upload-form" class="upload">
+        <label class="file-input">
+          <input id="file-input" type="file" accept=".mp3,.m4a">
+          <span id="file-label">Choose MP3 or M4A</span>
+        </label>
+        <button type="submit">Upload</button>
+      </form>
+    </section>
+  </main>
+
+  <footer class="footer">
+    Served directly by MiLumoHomeKit on the Raspberry Pi.
+  </footer>
+
+  <div id="toast" class="toast info" role="status" aria-live="polite"></div>
+
+  <script>
+    const statusBanner = document.getElementById('status-banner');
+    const deviceListEl = document.getElementById('device-list');
+    const deviceCountEl = document.getElementById('device-count');
+    const hueListEl = document.getElementById('hue-list');
+    const hueCountEl = document.getElementById('hue-count');
+    const refreshDevicesBtn = document.getElementById('refresh-devices');
+    const favoritesFilterBtn = document.getElementById('favorites-filter');
+    const refreshMediaBtn = document.getElementById('refresh-media');
+    const mp3ListEl = document.getElementById('mp3-list');
+    const uploadForm = document.getElementById('upload-form');
+    const fileInput = document.getElementById('file-input');
+    const fileLabel = document.getElementById('file-label');
+    const toastEl = document.getElementById('toast');
+    const connectionDot = document.getElementById('connection-dot');
+    const connectionLabel = document.getElementById('connection-label');
+
+    let toastTimeout = null;
+    const FAVORITES_STORAGE_KEY = 'milumo-device-favorites';
+    let favoritesStorageAvailable = true;
+    let favoriteDevices = loadFavoriteDevices();
+    let showFavoritesOnly = false;
+    let cachedAlexaDevices = [];
+
+    function setStatus(message, tone = 'info') {
+      statusBanner.textContent = message;
+      statusBanner.className = 'status-banner ' + tone;
+    }
+
+    function updateConnection(state, description) {
+      const label = description || (state === 'connected' ? 'Connected' : state === 'error' ? 'Disconnected' : 'Connecting…');
+      connectionLabel.textContent = label;
+      connectionDot.className = 'status-dot ' + (state === 'connected' ? 'connected' : state === 'error' ? 'error' : '');
+    }
+
+    function showToast(message, tone = 'info') {
+      toastEl.textContent = message;
+      toastEl.className = 'toast ' + tone + ' show';
+      clearTimeout(toastTimeout);
+      toastTimeout = setTimeout(() => {
+        toastEl.classList.remove('show');
+      }, 3500);
+    }
+
+    function canonicalDeviceName(name) {
+      return (name || '').trim();
+    }
+
+    function loadFavoriteDevices() {
+      if (!window.localStorage) {
+        favoritesStorageAvailable = false;
+        return new Set();
+      }
+      try {
+        const raw = window.localStorage.getItem(FAVORITES_STORAGE_KEY);
+        if (!raw) {
+          return new Set();
+        }
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          const cleaned = parsed
+            .map(canonicalDeviceName)
+            .filter(Boolean);
+          return new Set(cleaned);
+        }
+      } catch (error) {
+        console.warn('Unable to read favorites from storage', error);
+        favoritesStorageAvailable = false;
+      }
+      return new Set();
+    }
+
+    function persistFavoriteDevices() {
+      if (!favoritesStorageAvailable || !window.localStorage) {
+        return;
+      }
+      try {
+        const items = Array.from(favoriteDevices)
+          .filter(Boolean)
+          .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+        window.localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(items));
+      } catch (error) {
+        favoritesStorageAvailable = false;
+        console.warn('Unable to persist favorites', error);
+      }
+    }
+
+    function isDeviceFavorite(name) {
+      const key = canonicalDeviceName(name);
+      return !!key && favoriteDevices.has(key);
+    }
+
+    function toggleDeviceFavorite(name) {
+      const key = canonicalDeviceName(name);
+      if (!key) {
+        return { success: false, isFavorite: false };
+      }
+      const wasFavorite = favoriteDevices.has(key);
+      if (wasFavorite) {
+        favoriteDevices.delete(key);
+      } else {
+        favoriteDevices.add(key);
+      }
+      persistFavoriteDevices();
+      return { success: true, isFavorite: !wasFavorite };
+    }
+
+    function updateFavoriteButtonState(button, card, isFavorite) {
+      if (!button) {
+        return;
+      }
+      button.classList.add('favorite-toggle');
+      button.classList.toggle('active', !!isFavorite);
+      button.setAttribute('aria-pressed', isFavorite ? 'true' : 'false');
+      if (!button.disabled) {
+        button.textContent = isFavorite ? 'Favorited' : 'Favorite';
+      } else if (!button.textContent) {
+        button.textContent = 'Favorite';
+      }
+      if (card) {
+        card.classList.toggle('favorite', !!isFavorite);
+      }
+    }
+
+    function updateFavoritesFilterButton() {
+      if (!favoritesFilterBtn) {
+        return;
+      }
+      favoritesFilterBtn.classList.toggle('active', showFavoritesOnly);
+      favoritesFilterBtn.textContent = showFavoritesOnly ? 'Show All Devices' : 'Show Favorites';
+      favoritesFilterBtn.setAttribute('aria-pressed', showFavoritesOnly ? 'true' : 'false');
+    }
+
+    function describeCommandDetails(value) {
+      if (!value) {
+        return '';
+      }
+      if (typeof value === 'string') {
+        return value;
+      }
+      if (typeof value === 'object') {
+        if (value.url) {
+          return value.url;
+        }
+        if (value.type) {
+          return value.type;
+        }
+      }
+      return '';
+    }
+
+    function normalizeDeviceMembers(rawMembers) {
+      if (!Array.isArray(rawMembers)) {
+        return [];
+      }
+      const normalized = [];
+      for (const entry of rawMembers) {
+        if (typeof entry === 'string') {
+          const id = entry.trim();
+          if (id) {
+            normalized.push({ id, kind: 'rest', label: id });
+          }
+          continue;
+        }
+        if (entry && typeof entry === 'object') {
+          const rawId = typeof entry.id === 'string'
+            ? entry.id
+            : typeof entry.name === 'string'
+              ? entry.name
+              : '';
+          const id = rawId.trim();
+          if (!id) {
+            continue;
+          }
+          const kind = (typeof entry.kind === 'string' ? entry.kind : 'rest').trim().toLowerCase() || 'rest';
+          const label = kind === 'hue' ? id + ' (Hue)' : id;
+          normalized.push({ id, kind, label });
+        }
+      }
+      return normalized;
+    }
+
+    async function fetchJson(url, options = {}) {
+      const response = await fetch(url, options);
+      const contentType = response.headers.get('content-type') || '';
+      let data = null;
+
+      if (contentType.includes('application/json')) {
+        data = await response.json();
+      } else if (response.status !== 204) {
+        data = {};
+      }
+
+      if (!response.ok) {
+        const errorMessage = data && data.error ? data.error : 'Request failed with status ' + response.status;
+        const error = new Error(errorMessage);
+        error.status = response.status;
+        error.body = data;
+        throw error;
+      }
+
+      if (data && typeof data === 'object' && data.success === false) {
+        const error = new Error(data.error || 'Request failed');
+        error.status = response.status;
+        error.body = data;
+        throw error;
+      }
+
+      return data;
+    }
+
+    function renderAlexaDevices(devices = [], options = {}) {
+      if (!options.error) {
+        cachedAlexaDevices = Array.isArray(devices) ? [...devices] : [];
+      }
+
+      deviceListEl.innerHTML = '';
+
+      if (options.error) {
+        deviceCountEl.textContent = 'Unavailable';
+        const err = document.createElement('p');
+        err.className = 'muted';
+        err.textContent = options.error;
+        deviceListEl.appendChild(err);
+        return;
+      }
+
+      const allDevices = Array.isArray(devices) ? [...devices] : [];
+      const total = allDevices.length;
+      const visibleDevices = showFavoritesOnly
+        ? allDevices.filter((device) => isDeviceFavorite(device.name))
+        : allDevices;
+      const visibleCount = visibleDevices.length;
+
+      if (showFavoritesOnly) {
+        if (total === 0) {
+          deviceCountEl.textContent = 'No devices configured';
+        } else if (visibleCount === 0) {
+          deviceCountEl.textContent = 'No favorites saved (' + total + ' total)';
+        } else {
+          deviceCountEl.textContent = 'Favorites ' + visibleCount + '/' + total;
+        }
+      } else {
+        deviceCountEl.textContent = total ? total + (total === 1 ? ' device' : ' devices') : 'No devices configured';
+      }
+
+      if (!total) {
+        const empty = document.createElement('p');
+        empty.className = 'muted';
+        empty.textContent = 'No devices configured yet. Add devices through the REST API.';
+        deviceListEl.appendChild(empty);
+        return;
+      }
+
+      if (!visibleCount) {
+        const empty = document.createElement('p');
+        empty.className = 'muted';
+        empty.textContent = 'No favorite devices yet. Select "Favorite" on a device to pin it locally.';
+        deviceListEl.appendChild(empty);
+        return;
+      }
+
+      const sorted = [...visibleDevices].sort((a, b) => {
+        const nameA = (a.name || '').toLowerCase();
+        const nameB = (b.name || '').toLowerCase();
+        return nameA.localeCompare(nameB);
+      });
+
+      for (const device of sorted) {
+        const card = document.createElement('article');
+        card.className = 'device-card';
+
+        const deviceTypeRaw = typeof device.type === 'string' ? device.type : '';
+        const normalizedType = deviceTypeRaw.trim().toLowerCase();
+        const isGroup = normalizedType === 'group';
+        const members = normalizeDeviceMembers(device.members);
+        if (members.length) {
+          members.sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: 'base' }));
+        }
+
+        const header = document.createElement('h3');
+        const meta = document.createElement('span');
+        meta.className = 'device-meta';
+
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = device.name || 'Unnamed device';
+        const typeBadge = document.createElement('span');
+        typeBadge.className = 'badge';
+        const typeLabel = deviceTypeRaw
+          ? deviceTypeRaw.charAt(0).toUpperCase() + deviceTypeRaw.slice(1)
+          : 'Device';
+        typeBadge.textContent = typeLabel;
+        meta.appendChild(nameSpan);
+        meta.appendChild(typeBadge);
+        header.appendChild(meta);
+
+        const favoriteBtn = document.createElement('button');
+        favoriteBtn.type = 'button';
+        favoriteBtn.textContent = 'Favorite';
+
+        const canonicalName = canonicalDeviceName(device.name);
+        if (canonicalName) {
+          favoriteBtn.addEventListener('click', () => {
+            const { success, isFavorite } = toggleDeviceFavorite(device.name);
+            if (!success) {
+              showToast('Unable to update favorites for this device.', 'error');
+              return;
+            }
+            updateFavoriteButtonState(favoriteBtn, card, isFavorite);
+            showToast(isFavorite ? 'Added to favorites' : 'Removed from favorites', isFavorite ? 'success' : 'info');
+            updateFavoritesFilterButton();
+            if (showFavoritesOnly) {
+              renderAlexaDevices(cachedAlexaDevices);
+            }
+          });
+        } else {
+          favoriteBtn.disabled = true;
+          favoriteBtn.title = 'Assign a device name to enable favorites';
+        }
+
+        const isFavorite = isDeviceFavorite(device.name);
+        updateFavoriteButtonState(favoriteBtn, card, isFavorite);
+
+        header.appendChild(favoriteBtn);
+        card.appendChild(header);
+
+        if (isGroup) {
+          const membersLine = document.createElement('p');
+          membersLine.className = 'muted';
+          if (members.length) {
+            membersLine.textContent = 'Members: ' + members.map((member) => member.label).join(', ');
+          } else {
+            membersLine.textContent = 'This group has no members configured.';
+          }
+          card.appendChild(membersLine);
+        }
+
+        const commandContainer = document.createElement('div');
+        commandContainer.className = 'command-list';
+
+        const commands = device.commands || {};
+        let commandNames = Object.keys(commands);
+        if (isGroup && members.length) {
+          const defaults = ['on', 'off'];
+          for (const groupCommand of defaults) {
+            if (!commandNames.includes(groupCommand)) {
+              commandNames.push(groupCommand);
+            }
+          }
+        }
+
+        if (!commandNames.length) {
+          const noCommands = document.createElement('p');
+          noCommands.className = 'muted';
+          noCommands.textContent = isGroup
+            ? 'This group has no commands available.'
+            : 'This device has no commands.';
+          commandContainer.appendChild(noCommands);
+        } else {
+          commandNames.sort((a, b) => a.localeCompare(b));
+          for (const commandName of commandNames) {
+            const row = document.createElement('div');
+            row.className = 'command-row';
+
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = commandName;
+            button.addEventListener('click', () => sendCommand(device.name, commandName, button));
+
+            const detail = describeCommandDetails(commands[commandName]);
+            if (detail) {
+              const detailEl = document.createElement('span');
+              detailEl.className = 'command-detail';
+              detailEl.textContent = detail;
+              row.appendChild(detailEl);
+            } else if (isGroup && members.length && !(commandName in commands)) {
+              const detailEl = document.createElement('span');
+              detailEl.className = 'command-detail';
+              detailEl.textContent = 'Runs on: ' + members.map((member) => member.label).join(', ');
+              row.appendChild(detailEl);
+            }
+
+            row.prepend(button);
+            commandContainer.appendChild(row);
+          }
+        }
+
+        card.appendChild(commandContainer);
+        deviceListEl.appendChild(card);
+      }
+    }
+
+    function renderHueLights(lights = [], options = {}) {
+      hueListEl.innerHTML = '';
+
+      if (options.error) {
+        hueCountEl.textContent = 'Unavailable';
+        const err = document.createElement('p');
+        err.className = 'muted';
+        err.textContent = options.error;
+        hueListEl.appendChild(err);
+        return;
+      }
+
+      const total = lights.length;
+      hueCountEl.textContent = total ? total + (total === 1 ? ' light' : ' lights') : 'No lights discovered';
+
+      if (!total) {
+        const empty = document.createElement('p');
+        empty.className = 'muted';
+        empty.textContent = 'No Hue lights reported by the bridge.';
+        hueListEl.appendChild(empty);
+        return;
+      }
+
+      const sorted = [...lights].sort((a, b) => {
+        const nameA = (a.name || '').toLowerCase();
+        const nameB = (b.name || '').toLowerCase();
+        return nameA.localeCompare(nameB);
+      });
+
+      for (const light of sorted) {
+        const card = document.createElement('article');
+        card.className = 'device-card';
+        if (light.reachable === false) {
+          card.classList.add('offline');
+        }
+
+        const header = document.createElement('h3');
+        const title = document.createElement('span');
+        title.textContent = light.name || ('Light ' + light.id);
+        const badge = document.createElement('span');
+        const reachable = light.reachable !== false;
+        if (!reachable) {
+          badge.className = 'badge hue-unreachable';
+          badge.textContent = 'Unreachable';
+        } else if (light.is_on) {
+          badge.className = 'badge hue-on';
+          badge.textContent = 'On';
+        } else {
+          badge.className = 'badge hue-off';
+          badge.textContent = 'Off';
+        }
+        header.appendChild(title);
+        header.appendChild(badge);
+        card.appendChild(header);
+
+        const description = document.createElement('p');
+        description.className = 'muted';
+        description.textContent = reachable
+          ? 'Light ID: ' + light.id
+          : 'Hue reports this light as unreachable.';
+        card.appendChild(description);
+
+        const actions = document.createElement('div');
+        actions.className = 'command-list';
+
+        const toggleBtn = document.createElement('button');
+        toggleBtn.type = 'button';
+        toggleBtn.className = light.is_on ? 'secondary danger' : 'primary';
+        toggleBtn.textContent = light.is_on ? 'Turn Off' : 'Turn On';
+        toggleBtn.disabled = !reachable;
+        if (!reachable) {
+          toggleBtn.className = 'secondary';
+          toggleBtn.textContent = 'Unavailable';
+        }
+        toggleBtn.addEventListener('click', () => toggleHueLight(light, !light.is_on, toggleBtn));
+        actions.appendChild(toggleBtn);
+
+        card.appendChild(actions);
+        hueListEl.appendChild(card);
+      }
+    }
+
+    async function sendCommand(deviceName, commandName, button) {
+      const originalText = button.textContent;
+      button.disabled = true;
+      button.textContent = 'Working…';
+      try {
+        const payload = JSON.stringify({ command: commandName });
+        const response = await fetchJson('/alexa-devices/' + encodeURIComponent(deviceName) + '/command', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json'
+          },
+          body: payload
+        });
+        showToast(response.message || 'Command sent successfully', 'success');
+      } catch (error) {
+        console.error('Command failed', error);
+        showToast('Failed to execute command: ' + error.message, 'error');
+      } finally {
+        button.disabled = false;
+        button.textContent = originalText;
+      }
+    }
+
+    async function toggleHueLight(light, targetState, button) {
+      const label = light.name || ('Light ' + light.id);
+      button.disabled = true;
+      setStatus('Updating ' + label + '…', 'info');
+      try {
+        await fetchJson('/hue-lights/' + encodeURIComponent(light.id) + '/state', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ on: targetState })
+        });
+        showToast(label + ' turned ' + (targetState ? 'on' : 'off'), 'success');
+        const hueStatus = await fetchAndRenderHueLights();
+        if (hueStatus.ok) {
+          setStatus(label + ' turned ' + (targetState ? 'on' : 'off'), 'success');
+          updateConnection('connected', 'Connected');
+        } else {
+          setStatus('Hue lights refreshed with warnings: ' + (hueStatus.error || 'unknown error'), 'info');
+          if (hueStatus.reachable) {
+            updateConnection('connected', 'Connected (limited)');
+          } else {
+            updateConnection('error', 'Disconnected');
+          }
+        }
+      } catch (error) {
+        console.error('Failed to update Hue light', error);
+        showToast('Failed to update ' + label + ': ' + error.message, 'error');
+        setStatus('Failed to update ' + label + ': ' + error.message, 'error');
+        updateConnection('error', 'Disconnected');
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    function renderMp3List(files = []) {
+      mp3ListEl.innerHTML = '';
+
+      if (!files.length) {
+        const empty = document.createElement('p');
+        empty.className = 'muted';
+        empty.textContent = 'No audio files found.';
+        mp3ListEl.appendChild(empty);
+        return;
+      }
+
+      const sorted = [...files].sort((a, b) => a.localeCompare(b));
+
+      for (const fileName of sorted) {
+        const row = document.createElement('div');
+        row.className = 'mp3-row';
+
+        const label = document.createElement('span');
+        label.textContent = fileName;
+        row.appendChild(label);
+
+        const actions = document.createElement('div');
+        actions.className = 'mp3-actions';
+
+        const downloadLink = document.createElement('a');
+        downloadLink.href = '/mp3-files/' + encodeURIComponent(fileName);
+        downloadLink.className = 'link';
+        downloadLink.textContent = 'Download';
+        downloadLink.setAttribute('download', fileName);
+        actions.appendChild(downloadLink);
+
+        const deleteBtn = document.createElement('button');
+        deleteBtn.type = 'button';
+        deleteBtn.className = 'secondary danger';
+        deleteBtn.textContent = 'Delete';
+        deleteBtn.addEventListener('click', () => deleteMp3File(fileName, deleteBtn));
+        actions.appendChild(deleteBtn);
+
+        row.appendChild(actions);
+        mp3ListEl.appendChild(row);
+      }
+    }
+
+    async function deleteMp3File(fileName, button) {
+      const confirmed = window.confirm('Delete ' + fileName + '?');
+      if (!confirmed) {
+        return;
+      }
+      button.disabled = true;
+      try {
+        await fetchJson('/mp3-files/' + encodeURIComponent(fileName), {
+          method: 'DELETE'
+        });
+        showToast('Deleted ' + fileName, 'success');
+        await loadMp3List();
+      } catch (error) {
+        console.error('Delete failed', error);
+        showToast('Failed to delete file: ' + error.message, 'error');
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    async function fetchAndRenderAlexaDevices() {
+      try {
+        const data = await fetchJson('/alexa-devices');
+        const devices = Array.isArray(data.devices) ? data.devices : [];
+        renderAlexaDevices(devices);
+        const count = data.count != null ? data.count : devices.length;
+        return { ok: true, count, reachable: true };
+      } catch (error) {
+        console.error('Failed to load MiLumo devices', error);
+        renderAlexaDevices([], { error: error.message });
+        return { ok: false, error: error.message, reachable: typeof error.status === 'number' };
+      }
+    }
+
+    async function fetchAndRenderHueLights() {
+      try {
+        const data = await fetchJson('/hue-lights');
+        const lights = Array.isArray(data.lights) ? data.lights : [];
+        renderHueLights(lights);
+        const count = data.count != null ? data.count : lights.length;
+        return { ok: true, count, reachable: true };
+      } catch (error) {
+        console.error('Failed to load Hue lights', error);
+        renderHueLights([], { error: error.message });
+        return { ok: false, error: error.message, reachable: typeof error.status === 'number' };
+      }
+    }
+
+    async function loadAllDevices() {
+      setStatus('Loading devices…', 'info');
+      updateConnection('connecting');
+
+      const [alexaStatus, hueStatus] = await Promise.all([
+        fetchAndRenderAlexaDevices(),
+        fetchAndRenderHueLights()
+      ]);
+
+      const successParts = [];
+      if (alexaStatus.ok) {
+        successParts.push(alexaStatus.count + ' MiLumo ' + (alexaStatus.count === 1 ? 'device' : 'devices'));
+      }
+      if (hueStatus.ok) {
+        successParts.push(hueStatus.count + ' Hue ' + (hueStatus.count === 1 ? 'light' : 'lights'));
+      }
+
+      const failureParts = [];
+      if (!alexaStatus.ok && alexaStatus.error) {
+        failureParts.push('MiLumo devices: ' + alexaStatus.error);
+      }
+      if (!hueStatus.ok && hueStatus.error) {
+        failureParts.push('Hue lights: ' + hueStatus.error);
+      }
+
+      const reachable = alexaStatus.reachable || hueStatus.reachable;
+
+      if (successParts.length) {
+        const detail = failureParts.length ? ' • ' + failureParts.join(' • ') : '';
+        const tone = failureParts.length ? 'info' : 'success';
+        setStatus('Loaded ' + successParts.join(' • ') + detail, tone);
+        updateConnection('connected', failureParts.length ? 'Connected (limited)' : 'Connected');
+      } else if (reachable) {
+        const message = failureParts.join(' • ') || 'Device endpoints responded but returned no data.';
+        setStatus(message, 'info');
+        updateConnection('connected', 'Connected (limited)');
+      } else {
+        setStatus('Unable to reach MiLumo REST API', 'error');
+        updateConnection('error', 'Disconnected');
+      }
+
+      return { alexaStatus, hueStatus };
+    }
+
+    async function loadMp3List() {
+      try {
+        const data = await fetchJson('/mp3-files');
+        renderMp3List(Array.isArray(data.files) ? data.files : []);
+      } catch (error) {
+        console.error('Failed to load mp3 list', error);
+        mp3ListEl.innerHTML = '';
+        const err = document.createElement('p');
+        err.className = 'muted';
+        err.textContent = 'Failed to load audio files: ' + error.message;
+        mp3ListEl.appendChild(err);
+      }
+    }
+
+    uploadForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) {
+        showToast('Pick a file to upload', 'info');
+        return;
+      }
+
+      setStatus('Uploading ' + file.name + '…', 'info');
+      const formData = new FormData();
+      formData.append('file', file);
+
+      try {
+        const response = await fetchJson('/upload-mp3', {
+          method: 'POST',
+          body: formData
+        });
+        showToast(response.message || 'Upload successful', 'success');
+        fileInput.value = '';
+        fileLabel.textContent = 'Choose MP3 or M4A';
+        await loadMp3List();
+        setStatus('Upload complete', 'success');
+      } catch (error) {
+        console.error('Upload failed', error);
+        showToast('Upload failed: ' + error.message, 'error');
+        setStatus('Upload failed: ' + error.message, 'error');
+      }
+    });
+
+    fileInput.addEventListener('change', () => {
+      if (!fileInput.files || !fileInput.files.length) {
+        fileLabel.textContent = 'Choose MP3 or M4A';
+        return;
+      }
+      const file = fileInput.files[0];
+      fileLabel.textContent = file.name;
+    });
+
+    if (favoritesFilterBtn) {
+      favoritesFilterBtn.addEventListener('click', () => {
+        showFavoritesOnly = !showFavoritesOnly;
+        updateFavoritesFilterButton();
+        renderAlexaDevices(cachedAlexaDevices);
+      });
+    }
+
+    refreshDevicesBtn.addEventListener('click', () => {
+      loadAllDevices();
+    });
+
+    refreshMediaBtn.addEventListener('click', () => {
+      loadMp3List();
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        loadAllDevices();
+      }
+    });
+
+    updateFavoritesFilterButton();
+    loadAllDevices();
+    loadMp3List();
+  </script>
+</body>
+</html>

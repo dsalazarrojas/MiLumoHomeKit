@@ -6,9 +6,9 @@ Manages Alexa-controlled devices and their voice commands.
 import os
 import logging
 import requests
-from typing import Dict, List, Any, Optional, Union
+from typing import Dict, List, Any, Optional, Union, Set, Tuple, Callable
 from pathlib import Path
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 import threading
 import time
 
@@ -18,11 +18,55 @@ from mp3_player import MP3Player, create_mp3_player
 logger = logging.getLogger(__name__)
 
 @dataclass
+class GroupMember:
+    """Represents a member of a group device."""
+    kind: str
+    id: str
+
+    @classmethod
+    def from_raw(cls, raw: Union[str, Dict[str, Any], 'GroupMember']) -> Optional['GroupMember']:
+        """Parse a raw member entry into a GroupMember."""
+        if isinstance(raw, GroupMember):
+            return raw
+        if isinstance(raw, str):
+            normalized = raw.strip()
+            if not normalized:
+                return None
+            return cls(kind='rest', id=normalized)
+        if isinstance(raw, dict):
+            kind = str(raw.get('kind', 'rest')).strip().lower() or 'rest'
+            identifier = raw.get('id') or raw.get('name')
+            if not identifier:
+                logger.warning(f"Group member entry missing identifier: {raw}")
+                return None
+            identifier = str(identifier).strip()
+            if not identifier:
+                logger.warning(f"Group member entry has empty identifier: {raw}")
+                return None
+            return cls(kind=kind, id=identifier)
+        logger.warning(f"Unsupported group member entry type: {raw!r}")
+        return None
+
+    @classmethod
+    def parse_list(cls, raw_members: Optional[List[Any]]) -> List['GroupMember']:
+        """Normalize a list of raw members into GroupMember objects."""
+        if not raw_members:
+            return []
+        normalized: List[GroupMember] = []
+        for entry in raw_members:
+            member = cls.from_raw(entry)
+            if member:
+                normalized.append(member)
+        return normalized
+
+
+@dataclass
 class AlexaDevice:
     """Represents an Alexa-controlled device."""
     name: str
     type: str
-    commands: Dict[str, Union[str, Dict[str, Any]]]
+    commands: Dict[str, Union[str, Dict[str, Any]]] = field(default_factory=dict)
+    members: List[GroupMember] = field(default_factory=list)
     
     def __post_init__(self):
         """Validate device data after initialization."""
@@ -32,14 +76,32 @@ class AlexaDevice:
         if not self.type:
             raise ValueError("Device type cannot be empty")
         
+        self.type = self.type.strip().lower()
+        
+        if self.commands is None:
+            self.commands = {}
         if not isinstance(self.commands, dict):
             raise ValueError("Commands must be a dictionary")
         
-        if not self.commands:
+        if self.members is None:
+            self.members = []
+        if not isinstance(self.members, list):
+            raise ValueError("Members must be a list")
+        
+        cleaned_members: List[GroupMember] = []
+        for member in self.members:
+            parsed = GroupMember.from_raw(member)
+            if parsed and parsed.id != self.name:
+                cleaned_members.append(parsed)
+            elif parsed and parsed.id == self.name:
+                logger.warning(f"Group '{self.name}' references itself; skipping member.")
+        self.members = cleaned_members
+        
+        if not self.is_group() and not self.commands:
             raise ValueError("Device must have at least one command")
         
-        # Validate common commands exist
-        valid_types = ['light', 'switch', 'tv', 'fan', 'outlet']
+        # Validate common commands exist for standard device types (excluding groups)
+        valid_types = ['light', 'switch', 'tv', 'fan', 'outlet', 'group']
         if self.type not in valid_types:
             logger.warning(f"Device type '{self.type}' not in standard types: {valid_types}")
     
@@ -65,10 +127,19 @@ class AlexaDevice:
         """Check if a command is a URL command."""
         cmd_value = self.commands.get(command)
         return isinstance(cmd_value, dict) and cmd_value.get('type') == 'url'
+
+    def is_trigger_command(self, command: str) -> bool:
+        """Check if a command is an Alexa trigger command."""
+        cmd_value = self.commands.get(command)
+        return isinstance(cmd_value, dict) and cmd_value.get('type') == 'alexa_trigger'
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
         return asdict(self)
+    
+    def is_group(self) -> bool:
+        """Determine if this device represents a group."""
+        return self.type == 'group'
 
 class AlexaDeviceManager:
     """Manages Alexa devices and command execution."""
@@ -103,6 +174,8 @@ class AlexaDeviceManager:
         self.http_timeout = 10  # seconds
         self.http_session = requests.Session()
         self.http_session.timeout = self.http_timeout
+        self.group_member_handlers: Dict[str, Callable[[str, GroupMember], bool]] = {}
+        self.trigger_command_handler: Optional[Callable[[str, str, AlexaDevice], bool]] = None
         
         logger.info(f"AlexaDeviceManager initialized - MP3 directory: {self.mp3_directory}")
         
@@ -144,10 +217,13 @@ class AlexaDeviceManager:
             alexa_devices = config.get('alexa_devices', [])
             for device_data in alexa_devices:
                 try:
+                    raw_members = device_data.get('members', [])
+                    members = GroupMember.parse_list(raw_members)
                     device = AlexaDevice(
                         name=device_data['name'],
                         type=device_data['type'],
-                        commands=device_data['commands']
+                        commands=device_data.get('commands', {}),
+                        members=members
                     )
                     self.devices[device.name] = device
                     logger.debug(f"Loaded device: {device.name} ({device.type})")
@@ -166,24 +242,44 @@ class AlexaDeviceManager:
                 audio_config = config.get('audio_config', {})
             else:
                 audio_config = {}
-            
+        
             # Create MP3 player
             self.mp3_player = create_mp3_player(
                 audio_config=audio_config,
                 force_mock=self.force_mock_player
             )
-            
+        
             logger.info("MP3 player initialized successfully")
-            
+        
         except Exception as e:
             logger.error(f"Error initializing MP3 player: {e}")
             # Create mock player as fallback
             self.mp3_player = create_mp3_player(force_mock=True)
-    
+
+    def register_group_member_handler(self, kind: str, handler: Callable[[str, GroupMember], bool]) -> None:
+        """Register a custom handler for group members of a given kind."""
+        if not kind or not callable(handler):
+            logger.warning("Attempted to register invalid group handler")
+            return
+        normalized = kind.strip().lower()
+        if not normalized:
+            logger.warning("Attempted to register group handler with empty kind")
+            return
+        self.group_member_handlers[normalized] = handler
+        logger.info(f"Registered group handler for kind '{normalized}'")
+
+    def register_trigger_command_handler(self, handler: Callable[[str, str, AlexaDevice], bool]) -> None:
+        """Register a callback to execute Alexa trigger commands."""
+        if not callable(handler):
+            logger.warning("Attempted to register invalid trigger command handler")
+            return
+        self.trigger_command_handler = handler
+        logger.info("Registered Alexa trigger command handler")
+
     def get_devices(self) -> List[AlexaDevice]:
         """
         Get all Alexa devices.
-        
+
         Returns:
             List of AlexaDevice objects
         """
@@ -203,7 +299,13 @@ class AlexaDeviceManager:
         with self._lock:
             return self.devices.get(name)
     
-    def add_device(self, name: str, device_type: str, commands: Dict[str, Union[str, Dict[str, Any]]]) -> bool:
+    def add_device(
+        self,
+        name: str,
+        device_type: str,
+        commands: Optional[Dict[str, Union[str, Dict[str, Any]]]] = None,
+        members: Optional[List[Any]] = None
+    ) -> bool:
         """
         Add a new Alexa device.
         
@@ -211,6 +313,7 @@ class AlexaDeviceManager:
             name: Device name
             device_type: Device type (light, switch, tv, etc.)
             commands: Dictionary mapping command names to MP3 files or URL objects
+            members: Optional list of member names (for group devices)
             
         Returns:
             True if added successfully, False otherwise
@@ -222,12 +325,20 @@ class AlexaDeviceManager:
                     logger.warning(f"Device '{name}' already exists")
                     return False
                 
+                normalized_commands = commands or {}
+                normalized_members = GroupMember.parse_list(members)
+                
                 # Create and validate device
-                device = AlexaDevice(name=name, type=device_type, commands=commands)
+                device = AlexaDevice(
+                    name=name,
+                    type=device_type,
+                    commands=normalized_commands,
+                    members=normalized_members
+                )
                 
                 # Validate MP3 files exist (skip URL commands)
                 missing_files = []
-                for command, cmd_value in commands.items():
+                for command, cmd_value in normalized_commands.items():
                     if isinstance(cmd_value, str):  # MP3 file
                         mp3_path = self.mp3_directory / cmd_value
                         if not mp3_path.exists():
@@ -237,6 +348,8 @@ class AlexaDeviceManager:
                         url = cmd_value.get('url')
                         if not url or not isinstance(url, str):
                             logger.warning(f"Invalid URL command '{command}' for device '{name}'")
+                    elif isinstance(cmd_value, dict) and cmd_value.get('type') == 'alexa_trigger':
+                        continue
                 
                 if missing_files:
                     logger.warning(f"MP3 files not found for device '{name}': {missing_files}")
@@ -255,8 +368,13 @@ class AlexaDeviceManager:
             logger.error(f"Error adding device '{name}': {e}")
             return False
     
-    def update_device(self, name: str, device_type: str = None, 
-                     commands: Dict[str, Union[str, Dict[str, Any]]] = None) -> bool:
+    def update_device(
+        self,
+        name: str,
+        device_type: Optional[str] = None,
+        commands: Optional[Dict[str, Union[str, Dict[str, Any]]]] = None,
+        members: Optional[List[Any]] = None
+    ) -> bool:
         """
         Update an existing Alexa device.
         
@@ -264,6 +382,7 @@ class AlexaDeviceManager:
             name: Device name
             device_type: New device type (optional)
             commands: New commands dictionary (optional)
+            members: New members list (optional, for groups)
             
         Returns:
             True if updated successfully, False otherwise
@@ -282,7 +401,10 @@ class AlexaDeviceManager:
                     device.type = device_type
                 
                 if commands is not None:
-                    device.commands = commands
+                    device.commands = commands or {}
+                
+                if members is not None:
+                    device.members = GroupMember.parse_list(members)
                 
                 # Re-validate device
                 device.__post_init__()
@@ -338,56 +460,121 @@ class AlexaDeviceManager:
         """
         try:
             with self._lock:
-                logger.info(f"Device Manager: Looking up device '{device_name}' for command '{command}'")
-                
-                # Get device
-                device = self.devices.get(device_name)
-                if not device:
-                    logger.error(f"Device Manager: Device '{device_name}' not found")
-                    return False
-                
-                # Check if command exists
-                if not device.has_command(command):
-                    logger.error(f"Device Manager: Command '{command}' not found for device '{device_name}'")
-                    return False
-                
-                # Handle URL commands
-                if device.is_url_command(command):
-                    logger.info(f"Device Manager: Executing URL command '{command}' for device '{device_name}'")
-                    return self._execute_url_command(device_name, command, device.get_command_url(command))
-                
-                # Handle MP3 commands (existing logic)
-                mp3_file = device.get_mp3_file(command)
-                if not mp3_file:
-                    logger.error(f"Device Manager: No MP3 file found for command '{command}' on device '{device_name}'")
-                    return False
-                
-                logger.info(f"Device Manager: Found audio file '{mp3_file}' for command '{command}' on device '{device_name}'")
-                
-                # Build full path to MP3 file
-                mp3_path = self.mp3_directory / mp3_file
-                if not mp3_path.exists():
-                    logger.error(f"Device Manager: Audio file not found at path: {mp3_path}")
-                    return False
-                
-                logger.info(f"Device Manager: Audio file exists at: {mp3_path}")
-                
-                # Queue MP3 for playback
-                if self.mp3_player:
-                    logger.info(f"Device Manager: Sending audio file to MP3 player: {mp3_path}")
-                    success = self.mp3_player.play_mp3(str(mp3_path))
-                    if success:
-                        logger.info(f"Device Manager: Successfully queued command '{command}' for device '{device_name}' -> {mp3_file}")
-                    else:
-                        logger.error(f"Device Manager: Failed to queue audio file: {mp3_path}")
-                    return success
-                else:
-                    logger.error("Device Manager: MP3 player not initialized")
-                    return False
+                return self._execute_device_command(device_name, command, visited=set())
                     
         except Exception as e:
             logger.error(f"Error executing command '{command}' for device '{device_name}': {e}")
             return False
+    
+    def _execute_device_command(self, device_name: str, command: str, visited: Set[str]) -> bool:
+        """
+        Internal helper to execute a command for a specific device with cycle detection.
+        """
+        logger.info(f"Device Manager: Looking up device '{device_name}' for command '{command}'")
+        
+        if device_name in visited:
+            logger.error(f"Device Manager: Detected circular group reference while resolving '{device_name}'")
+            return False
+        
+        visited.add(device_name)
+        
+        device = self.devices.get(device_name)
+        if not device:
+            logger.error(f"Device Manager: Device '{device_name}' not found")
+            return False
+        
+        # Direct command found on device (MP3 or URL)
+        if device.has_command(command):
+            if device.is_url_command(command):
+                logger.info(f"Device Manager: Executing URL command '{command}' for device '{device_name}'")
+                return self._execute_url_command(device_name, command, device.get_command_url(command))
+
+            if device.is_trigger_command(command):
+                logger.info(f"Device Manager: Executing Alexa trigger command '{command}' for device '{device_name}'")
+                if self.trigger_command_handler:
+                    return self.trigger_command_handler(device_name, command, device)
+                logger.error("Device Manager: No Alexa trigger command handler is registered")
+                return False
+            
+            mp3_file = device.get_mp3_file(command)
+            if not mp3_file:
+                logger.error(f"Device Manager: No MP3 file found for command '{command}' on device '{device_name}'")
+                return False
+            
+            logger.info(f"Device Manager: Found audio file '{mp3_file}' for command '{command}' on device '{device_name}'")
+            mp3_path = self.mp3_directory / mp3_file
+            if not mp3_path.exists():
+                logger.error(f"Device Manager: Audio file not found at path: {mp3_path}")
+                return False
+            
+            logger.info(f"Device Manager: Audio file exists at: {mp3_path}")
+            if self.mp3_player:
+                logger.info(f"Device Manager: Sending audio file to MP3 player: {mp3_path}")
+                success = self.mp3_player.play_mp3(str(mp3_path))
+                if success:
+                    logger.info(f"Device Manager: Successfully queued command '{command}' for device '{device_name}' -> {mp3_file}")
+                else:
+                    logger.error(f"Device Manager: Failed to queue audio file: {mp3_path}")
+                return success
+            
+            logger.error("Device Manager: MP3 player not initialized")
+            return False
+        
+        # Fall back to group handling
+        if device.is_group():
+            return self._execute_group_command(device, command, visited)
+        
+        logger.error(f"Device Manager: Command '{command}' not found for device '{device_name}'")
+        return False
+    
+    def _execute_group_command(self, device: AlexaDevice, command: str, visited: Set[str]) -> bool:
+        """
+        Execute a command for a group by cascading to member devices.
+        """
+        if not device.members:
+            logger.warning(f"Group '{device.name}' has no members to execute command '{command}'")
+            return False
+        
+        member_summary = [f"{member.kind}:{member.id}" for member in device.members]
+        logger.info(f"Group Command: Executing '{command}' for group '{device.name}' with members {member_summary}")
+        results: List[Tuple[str, bool]] = []
+        
+        for member in device.members:
+            member_kind = (member.kind or 'rest').lower()
+            member_id = member.id
+
+            if member_kind in ('rest', 'group', 'alexa', 'milumo'):
+                if member_id == device.name:
+                    logger.warning(f"Group '{device.name}' references itself; skipping to avoid recursion")
+                    continue
+                child_visited = set(visited)
+                success = self._execute_device_command(member_id, command, child_visited)
+                results.append((member_id, success))
+                continue
+
+            handler = self.group_member_handlers.get(member_kind)
+            if handler:
+                try:
+                    success = handler(command, member)
+                    results.append((f"{member_kind}:{member_id}", success))
+                except Exception as exc:
+                    logger.error(f"Group handler for kind '{member_kind}' failed on member '{member_id}': {exc}")
+                    results.append((f"{member_kind}:{member_id}", False))
+            else:
+                logger.warning(f"No handler registered for group member kind '{member_kind}' in group '{device.name}'")
+                results.append((f"{member_kind}:{member_id}", False))
+        
+        if not results:
+            logger.warning(f"Group '{device.name}' could not execute '{command}' because no valid members were processed")
+            return False
+        
+        failed_members = [name for name, success in results if not success]
+        if failed_members:
+            logger.warning(f"Group '{device.name}' partial failure executing '{command}' for members: {failed_members}")
+            return False
+        
+        logger.info(f"Group '{device.name}' successfully executed '{command}' across {len(results)} members")
+        return True
     
     def _execute_url_command(self, device_name: str, command: str, url: str) -> bool:
         """
@@ -492,6 +679,8 @@ class AlexaDeviceManager:
             elif isinstance(cmd_value, dict) and cmd_value.get('type') == 'url':
                 # URL commands are always "valid" (we can't easily check URL availability)
                 result[command] = True
+            elif isinstance(cmd_value, dict) and cmd_value.get('type') == 'alexa_trigger':
+                result[command] = self.trigger_command_handler is not None
             else:
                 result[command] = False
         

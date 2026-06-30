@@ -1,0 +1,7 @@
+tunnel: <TUNNEL-UUID>
+credentials-file: /home/pi/.cloudflared/<TUNNEL-UUID>.json
+
+ingress:
+  - hostname: alexaapi.gic.mx
+    service: http://localhost:8081
+  - service: http_status:404

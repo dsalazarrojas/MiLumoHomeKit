@@ -9,6 +9,7 @@ import subprocess
 import threading
 import time
 import queue
+import shutil
 from typing import Optional, Dict, Any
 from pathlib import Path
 
@@ -32,9 +33,19 @@ class MP3Player:
         self.stop_requested = False
         
         # Configuration
+        # basic audio settings
         self.volume_level = self.audio_config.get('volume_level', 80)
         self.timeout_seconds = self.audio_config.get('timeout_seconds', 30)
         self.output_device = self.audio_config.get('output_device', 'usb')
+
+        # WAV conversion and player priority
+        self.wav_sample_rate = int(self.audio_config.get('wav_sample_rate', 8000))
+        self.wav_channels = int(self.audio_config.get('wav_channels', 1))
+        self.wav_bit_depth = int(self.audio_config.get('wav_bit_depth', 16))
+        # ALSA device identifier for aplay (optional, e.g. "plughw:1,0" or pipewire name)
+        self.alsa_device = self.audio_config.get('alsa_device', None)
+        # player priority - place 'aplay_wav' first for fastest playback when WAV exists
+        self.player_priority = self.audio_config.get('player_priority', ['aplay_wav', 'mpv', 'omxplayer', 'afplay', 'mock'])
         
         # Setup audio environment variables for mpv
         self._setup_audio_environment()
@@ -84,6 +95,156 @@ class MP3Player:
         for var in audio_env_vars:
             value = os.environ.get(var, 'NOT SET')
             logger.debug(f"  {var}={value}")
+
+    def _get_wav_path(self, file_path: str) -> str:
+        """
+        Return the expected WAV path for a given source file. Uses a stable,
+        non-destructive suffix so we can check/create the preconverted file
+        next to the original without changing configs.
+        """
+        p = Path(file_path)
+        # Use a clear, non-conflicting name for the optimized WAV
+        # e.g. angel_on.mp3 -> angel_on.wavOptimizedForPi.wav
+        wav_name = f"{p.stem}.wavOptimizedForPi.wav"
+        return str(p.with_name(wav_name))
+
+    def _ensure_wav(self, file_path: str) -> str:
+        """
+        Ensure there is a WAV in the optimized format available for playback.
+        If the source is already a matching WAV, return it. If not and ffmpeg
+        is available, create a 8kHz mono 16-bit WAV alongside the original and
+        return its path. If conversion isn't possible, return the original file_path.
+        """
+        # If the source is already a WAV file, prefer it (avoid reconverting)
+        p = Path(file_path)
+        if p.suffix.lower() == '.wav':
+            return file_path
+
+        wav_path = self._get_wav_path(file_path)
+        if os.path.exists(wav_path):
+            return wav_path
+
+        # If ffmpeg isn't available, don't attempt conversion
+        if shutil.which('ffmpeg') is None:
+            logger.debug("ffmpeg not found; will play original file")
+            return file_path
+
+        # Prepare lock and temp paths for safe concurrent conversion
+        lock_path = wav_path + '.lock'
+        tmp_path = wav_path + f'.tmp.{os.getpid()}'
+
+        # Helper to read PID from lockfile
+        def _read_lock_pid(path: str) -> int:
+            try:
+                with open(path, 'r') as fh:
+                    content = fh.read().strip()
+                    return int(content) if content.isdigit() else 0
+            except Exception:
+                return 0
+
+        # Try to acquire lock using O_EXCL create, if exists wait for owner to finish
+        lock_acquired = False
+        wait_start = time.time()
+        wait_timeout = 30  # seconds
+
+        while True:
+            try:
+                # Create lock file atomically
+                fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    os.write(fd, str(os.getpid()).encode())
+                finally:
+                    os.close(fd)
+                lock_acquired = True
+                break
+            except FileExistsError:
+                # Lockfile exists - check if target was created while waiting
+                if os.path.exists(wav_path):
+                    return wav_path
+
+                # If lockfile is stale (PID not running), remove it and retry
+                lock_pid = _read_lock_pid(lock_path)
+                if lock_pid:
+                    try:
+                        os.kill(lock_pid, 0)
+                        # owner is still running; wait a bit and retry
+                    except OSError:
+                        # stale lock - remove and retry
+                        try:
+                            os.remove(lock_path)
+                            logger.debug(f"Removed stale lockfile: {lock_path}")
+                        except Exception:
+                            pass
+                else:
+                    # content unreadable - remove and retry
+                    try:
+                        os.remove(lock_path)
+                    except Exception:
+                        pass
+
+                if time.time() - wait_start > wait_timeout:
+                    logger.warning(f"Timeout waiting for conversion lock: {lock_path}")
+                    break
+
+                time.sleep(0.2)
+                continue
+            except Exception as e:
+                logger.warning(f"Unexpected error when acquiring lock {lock_path}: {e}")
+                break
+
+        # If we own the lock, perform conversion and atomically rename
+        if lock_acquired:
+            try:
+                logger.info(f"Converting audio to optimized WAV: {wav_path}")
+                ffmpeg_cmd = [
+                    'ffmpeg', '-y', '-i', file_path,
+                    '-ar', str(self.wav_sample_rate),
+                    '-ac', str(self.wav_channels),
+                    '-acodec', 'pcm_s16le',
+                    tmp_path
+                ]
+                result = subprocess.run(ffmpeg_cmd, capture_output=True, text=True, timeout=60)
+                if result.returncode == 0 and os.path.exists(tmp_path):
+                    try:
+                        # Atomic replace
+                        os.replace(tmp_path, wav_path)
+                        logger.info(f"WAV conversion completed: {wav_path}")
+                        return wav_path
+                    except Exception as e:
+                        logger.warning(f"Failed to atomically move tmp to final WAV: {e}")
+                        try:
+                            if os.path.exists(tmp_path):
+                                os.remove(tmp_path)
+                        except Exception:
+                            pass
+                        return file_path
+                else:
+                    stderr = (result.stderr or '').strip()
+                    logger.warning(f"ffmpeg failed to convert {file_path} -> {wav_path}: {stderr}")
+                    try:
+                        if os.path.exists(tmp_path):
+                            os.remove(tmp_path)
+                    except Exception:
+                        pass
+                    return file_path
+            except Exception as e:
+                logger.warning(f"Exception while converting audio: {e}")
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except Exception:
+                    pass
+                return file_path
+            finally:
+                # Release lock
+                try:
+                    if os.path.exists(lock_path):
+                        os.remove(lock_path)
+                except Exception:
+                    pass
+
+        # If we couldn't acquire lock within timeout, fallback to original
+        return file_path
     
     def _check_omxplayer(self) -> bool:
         """
@@ -185,8 +346,11 @@ class MP3Player:
             self.is_playing = True
             logger.info(f"🔊 MP3 Player: Starting playback of: {file_path}")
             
+            # Ensure optimized WAV is used when possible (fastest path)
+            play_path = self._ensure_wav(file_path)
+
             # Build audio player command
-            cmd = self._build_audio_command(file_path, volume)
+            cmd = self._build_audio_command(play_path, volume)
             logger.info(f"🎛️ MP3 Player: Audio command: {' '.join(cmd)}")
             
             # Log audio environment for debugging
@@ -239,31 +403,44 @@ class MP3Player:
         Returns:
             List of command arguments
         """
-        # Check which audio player is available
+        # Prefer very fast playback path when an 8kHz WAV and aplay exist
         try:
-            # Try mpv first (best for Bluetooth on Pi)
-            result = subprocess.run(['which', 'mpv'], 
-                                  capture_output=True, text=True, timeout=5)
-            if result.returncode == 0:
+            is_wav = str(file_path).lower().endswith('.wav')
+            if 'aplay_wav' in self.player_priority and is_wav and shutil.which('aplay'):
+                return self._build_aplay_command(file_path, volume)
+
+            # Fallback to configured priority list
+            # Check for mpv
+            if 'mpv' in self.player_priority and shutil.which('mpv'):
                 return self._build_mpv_command(file_path, volume)
-            
-            # Try omxplayer (Raspberry Pi with ALSA)
-            result = subprocess.run(['which', 'omxplayer'], 
-                                  capture_output=True, text=True, timeout=5)
-            if result.returncode == 0:
+
+            # Check for omxplayer
+            if 'omxplayer' in self.player_priority and shutil.which('omxplayer'):
                 return self._build_omxplayer_command(file_path, volume)
-            
-            # Try afplay (macOS)
-            result = subprocess.run(['which', 'afplay'], 
-                                  capture_output=True, text=True, timeout=5)
-            if result.returncode == 0:
+
+            # Check for afplay (macOS)
+            if 'afplay' in self.player_priority and shutil.which('afplay'):
                 return self._build_afplay_command(file_path, volume)
-                
+
         except Exception:
             pass
-            
-        # Fallback to mpv command structure
+
+        # Fallback: try mpv command structure even if which checks failed
         return self._build_mpv_command(file_path, volume)
+
+    def _build_aplay_command(self, file_path: str, volume: int) -> list:
+        """Build an aplay command for small PCM WAV files (no software decoding)."""
+        cmd = ['aplay', '-q', '-f', 'S16_LE', '-r', str(self.wav_sample_rate), '-c', str(self.wav_channels)]
+        if self.alsa_device:
+            # Let user supply an ALSA device like plughw:1,0
+            cmd.extend(['-D', str(self.alsa_device)])
+
+        # aplay doesn't support volume directly; rely on system volume.
+        # If amixer exists, we could set the PCM before playback (careful: global change).
+        cmd.append(file_path)
+
+        logger.debug(f"aplay command: {' '.join(cmd)}")
+        return cmd
     
     def _build_omxplayer_command(self, file_path: str, volume: int) -> list:
         """Build omxplayer command for Raspberry Pi."""

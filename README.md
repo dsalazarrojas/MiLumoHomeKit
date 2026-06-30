@@ -126,6 +126,8 @@ Configuration is done through JSON files in the `config` directory.
 
 The first time you run the bridge, it will attempt to automatically discover your Hue bridge. You will be prompted to press the link button on your Hue bridge to authorize the application. The connection details will be saved in `config/hue_config.json`.
 
+If your router or Wi-Fi changes and the Hue Bridge gets a new IP address, update `config/hue_config.json` or start the app with `--bridge-ip <new-ip>`. The bridge now falls back to rediscovery when a saved IP is no longer reachable.
+
 #### Alexa Devices
 
 Alexa devices are configured in `config/devices.json`. You need to create this file and add your devices. Here is an example:
@@ -156,6 +158,21 @@ Alexa devices are configured in `config/devices.json`. You need to create this f
 - **`name`**: The name of the device as it will appear in HomeKit.
 - **`type`**: The type of accessory to create in HomeKit. Supported types are `light`, `switch`, `fan`, and `tv`.
 - **`commands`**: A dictionary mapping actions (`on`, `off`) to the MP3 file that should be played for that action.
+
+For Alexa-only devices that you want Siri to control without MP3 playback, commands can also use Alexa trigger events:
+
+```json
+{
+    "name": "Angel",
+    "type": "light",
+    "commands": {
+        "on": { "type": "alexa_trigger" },
+        "off": { "type": "alexa_trigger" }
+    }
+}
+```
+
+This mode requires the Alexa Smart Home skill to have `Send Alexa Events` enabled and linked. MiLumo will then expose a separate Alexa routine trigger endpoint such as `Angel Trigger`, and HomeKit can continue showing the Siri-facing accessory as `Angel`.
 
 ### Step 5: Add Audio Files
 

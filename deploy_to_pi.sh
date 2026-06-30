@@ -6,8 +6,11 @@
 set -e
 
 # Configuration - using environment variables with defaults
-PI_USER="${PI_USER:-pi}"
-PI_HOST="${1:-${PI_HOST:-raspberrypi.local}}"  # Allow override via command line or environment variable
+RASPBERRY_USER="${RASPBERRY_USER:-${PI_USER:-pi}}"
+RASPBERRY_HOST="${RASPBERRY_HOST:-${PI_HOST:-raspberrypi.local}}"
+RASPBERRY_PASSWORD="${RASPBERRY_PASSWORD:-${PI_PASSWORD:-}}"
+PI_USER="$RASPBERRY_USER"
+PI_HOST="${1:-$RASPBERRY_HOST}"  # Allow override via command line or environment variable
 PROJECT_DIR="/home/${PI_USER}/MiLumoHomeKit"
 SERVICE_NAME="milumohomekit"
 OLD_SERVICE_NAME="hue-homekit-bridge"
@@ -31,9 +34,37 @@ echo "Target: $PI_USER@$PI_HOST"
 echo "Project Directory: $PROJECT_DIR"
 echo ""
 
+# Ensure password is available for non-interactive SSH if needed
+if [ -z "$RASPBERRY_PASSWORD" ]; then
+    print_warning "RASPBERRY_PASSWORD is not set. SSH/rsync will prompt for password interactively."
+    SSH_CMD=(ssh -o StrictHostKeyChecking=no)
+    SCP_CMD=(scp -o StrictHostKeyChecking=no)
+    RSYNC_CMD=(rsync -e "ssh -o StrictHostKeyChecking=no")
+else
+    if ! command -v sshpass >/dev/null 2>&1; then
+        print_error "sshpass is required for password automation but is not installed."
+        exit 1
+    fi
+    SSH_CMD=(sshpass -p "$RASPBERRY_PASSWORD" ssh -o StrictHostKeyChecking=no)
+    SCP_CMD=(sshpass -p "$RASPBERRY_PASSWORD" scp -o StrictHostKeyChecking=no)
+    RSYNC_CMD=(sshpass -p "$RASPBERRY_PASSWORD" rsync -e "ssh -o StrictHostKeyChecking=no")
+fi
+
+ssh_exec() {
+    "${SSH_CMD[@]}" "$@"
+}
+
+scp_exec() {
+    "${SCP_CMD[@]}" "$@"
+}
+
+rsync_exec() {
+    "${RSYNC_CMD[@]}" "$@"
+}
+
 # Check if we can connect to the Pi
 print_step "Testing connection to Raspberry Pi..."
-if ! ssh -o ConnectTimeout=10 "$PI_USER@$PI_HOST" "echo 'Connection successful'" &>/dev/null; then
+if ! ssh_exec -o ConnectTimeout=10 "$PI_USER@$PI_HOST" "echo 'Connection successful'" &>/dev/null; then
     print_error "Cannot connect to $PI_USER@$PI_HOST"
     print_error "Please check:"
     print_error "  1. Raspberry Pi is powered on and connected to network"
@@ -44,7 +75,7 @@ fi
 print_success "Connected to Raspberry Pi"
 
 # Execute deployment on the Pi
-ssh "$PI_USER@$PI_HOST" "bash -s" << 'REMOTE_SCRIPT'
+ssh_exec "$PI_USER@$PI_HOST" "bash -s" << 'REMOTE_SCRIPT'
 set -e
 
 # Colors for remote output
@@ -82,30 +113,42 @@ REMOTE_SCRIPT
 
 print_step "Copying updated backup script first..."
 # Copy the updated backup script before running it
-scp backup_configs.sh "$PI_USER@$PI_HOST:$PROJECT_DIR/"
+scp_exec backup_configs.sh "$PI_USER@$PI_HOST:$PROJECT_DIR/"
 
 print_step "Running backup with updated script..."
-ssh "$PI_USER@$PI_HOST" "cd $PROJECT_DIR && chmod +x backup_configs.sh && ./backup_configs.sh"
+ssh_exec "$PI_USER@$PI_HOST" "cd $PROJECT_DIR && chmod +x backup_configs.sh && ./backup_configs.sh"
 
 print_step "Copying remaining updated files to Raspberry Pi..."
 
 # Create list of files to copy (exclude .git, .venv, __pycache__, etc.)
-rsync -avz --progress \
-    --exclude='.git' \
-    --exclude='.venv' \
-    --exclude='__pycache__' \
-    --exclude='*.pyc' \
-    --exclude='.pytest_cache' \
-    --exclude='config/devices.json' \
-    --exclude='config/hue_bridge.json' \
-    --exclude='config/homekit_state.json' \
-    --exclude='media/mp3s' \
-    ./ "$PI_USER@$PI_HOST:$PROJECT_DIR/"
+RSYNC_EXCLUDES=(
+    "--exclude=.git"
+    "--exclude=.venv"
+    "--exclude=__pycache__"
+    "--exclude=*.pyc"
+    "--exclude=.pytest_cache"
+    "--exclude=.DS_Store"
+    "--exclude=/frontend"
+    "--exclude=/frontend/**"
+    "--exclude=/frontend/***"
+    "--exclude=frontend"
+    "--exclude=frontend/**"
+    "--exclude=frontend/***"
+    "--exclude=node_modules"
+    "--exclude=*/node_modules"
+    "--exclude=*/node_modules/**"
+    "--exclude=config/devices.json"
+    "--exclude=config/hue_bridge.json"
+    "--exclude=config/homekit_state.json"
+    "--exclude=media/mp3s"
+)
+
+rsync_exec -avz --progress "${RSYNC_EXCLUDES[@]}" ./ "$PI_USER@$PI_HOST:$PROJECT_DIR/"
 
 print_success "Files copied to Raspberry Pi"
 
 # Continue deployment on the Pi
-ssh "$PI_USER@$PI_HOST" "bash -s" << 'REMOTE_SCRIPT2'
+ssh_exec "$PI_USER@$PI_HOST" "bash -s" << 'REMOTE_SCRIPT2'
 set -e
 
 RED='\033[0;31m'
@@ -138,6 +181,12 @@ fi
 "$HOME/.local/bin/uv" sync
 print_success "Dependencies updated"
 
+print_step "Ensuring system packages for audio/conversion are installed..."
+sudo apt update -y
+# Install ffmpeg, alsa-utils (aplay), mpv and pulseaudio if missing
+sudo apt install -y ffmpeg alsa-utils mpv pulseaudio pulseaudio-utils || true
+print_success "System audio/conversion packages ensured"
+
 print_step "Creating/updating systemd service..."
 SERVICE_FILE="/etc/systemd/system/$SERVICE_NAME.service"
 
@@ -150,6 +199,7 @@ After=network.target
 Type=simple
 User=${USER}
 WorkingDirectory=$PROJECT_DIR
+EnvironmentFile=-$PROJECT_DIR/config/milumo.env
 ExecStart=$HOME/.local/bin/uv run main.py --api-port 8081
 Restart=always
 RestartSec=10
