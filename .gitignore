@@ -6,8 +6,13 @@ config/
 *.log
 hue_homekit_bridge.log
 
-# Claude AI Assistant Files
+# AI / LLM Assistant Files
 .claude/
+.commandcode/
+opencode.json
+.fullContext*.txt
+fullContext*.txt
+MiLumoHomeKitContext*.py
 
 # Python version file
 .python-version
