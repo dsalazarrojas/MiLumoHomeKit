@@ -1,0 +1,1277 @@
+#!/usr/bin/env python3
+"""
+milumo — CLI for managing MiLumoHomeKit devices.
+
+Usage:
+  milumo list                                    List all devices
+  milumo list <name>                             Show device details
+  milumo add <name> --type <type> [options]      Add a device
+  milumo rm <name>                               Remove a device
+  milumo validate [--skip-echo]                  Validate devices.json + automations.json (+ Echo name check)
+  milumo push [--restart]                        Push devices.json to Pi
+  milumo pull                                    Pull devices.json from Pi
+  milumo diff                                    Diff local vs Pi devices.json
+  milumo echo-devices                            List Echo names known to Amazon TTS
+  milumo automations get                         Show Pi's Tuya automation rules + monitor status
+  milumo automations put [FILE]                  Upload automations.json to Pi and reload live
+  milumo automations pull                        Copy Pi's automations.json to local
+  milumo automations diff                        Diff local vs Pi automations.json
+
+Device types: light, switch, tv, fan, outlet, group
+
+Command options (for add):
+  --on <type>:<value>     ON command (e.g. alexa_say:message=avisa cena,device=everyone)
+  --off <type>:<value>    OFF command
+  --member <name>         Group member (repeatable)
+  --kind <kind>           Member kind: rest (default), hue, group, alexa, milumo
+
+Command types:
+  mp3:<file>              Play MP3 file (e.g. mp3:angel_on.mp3)
+  url:<url>               HTTP GET (e.g. url:http://192.168.0.56:8083/on)
+  alexa_trigger           Alexa trigger event
+  alexa_say:msg=<t>[,device=<d>[,lang=<l>]]   Alexa TTS
+  vlc                     VLC driver (on/off only)
+  shutdown_scheduler      Shutdown scheduler (on/off only)
+
+Echo device names:
+  alexa_say device= and alexa_tts.json default_device must match Amazon's exact
+  Echo accountName (casing matters for display/config consistency). Use
+  `milumo validate` to detect mismatches and fix them interactively.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from difflib import SequenceMatcher, get_close_matches
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from device_schema import (
+    VALID_DEVICE_TYPES,
+    VALID_MEMBER_KINDS,
+    validate_devices_config,
+)
+
+PROJECT_DIR = Path(__file__).resolve().parent
+DEVICES_FILE = PROJECT_DIR / "config" / "devices.json"
+TTS_CONFIG_FILE = PROJECT_DIR / "config" / "alexa_tts.json"
+AUTOMATIONS_FILE = PROJECT_DIR / "config" / "automations.json"
+
+VALID_TYPES = set(VALID_DEVICE_TYPES)
+COMMAND_TYPES_WITH_CONFIG = {"url", "alexa_say", "vlc", "shutdown_scheduler"}
+COMMAND_TYPES_TRIGGER = {"alexa_trigger"}
+
+# Pseudo-names used in config that are not Amazon accountNames.
+# "everyone" was previously mapped to announcement-with-no-device (broken);
+# prefer the multi-room group name Amazon exposes (locale-dependent).
+SAY_DEVICE_ALIASES = {
+    "everyone": ("En todas partes", "Everywhere", "All Devices", "Toda la casa"),
+}
+
+
+def _err(msg: str) -> None:
+    print(f"Error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def load_devices() -> dict:
+    if not DEVICES_FILE.exists():
+        _err(f"{DEVICES_FILE} not found")
+    with open(DEVICES_FILE) as f:
+        data = json.load(f)
+    if "alexa_devices" not in data:
+        data["alexa_devices"] = []
+    return data
+
+
+def save_devices(data: dict) -> None:
+    DEVICES_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = DEVICES_FILE.with_suffix(".json.tmp")
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    tmp.replace(DEVICES_FILE)
+    print(f"Saved {DEVICES_FILE}")
+
+
+def load_tts_config() -> Optional[dict]:
+    if not TTS_CONFIG_FILE.exists():
+        return None
+    try:
+        with open(TTS_CONFIG_FILE) as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"Warning: could not read {TTS_CONFIG_FILE}: {e}", file=sys.stderr)
+        return None
+
+
+def save_tts_config(cfg: dict) -> None:
+    TTS_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = TTS_CONFIG_FILE.with_suffix(".json.tmp")
+    with open(tmp, "w") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    tmp.replace(TTS_CONFIG_FILE)
+    print(f"Saved {TTS_CONFIG_FILE}")
+
+
+def find_device(data: dict, name: str) -> Optional[dict]:
+    for d in data["alexa_devices"]:
+        if d["name"].lower() == name.lower():
+            return d
+    return None
+
+
+def parse_command(raw: str) -> Tuple[str, Any]:
+    """Parse --on/--off value into (type, config_dict_or_string)."""
+    if ":" not in raw:
+        _err(f"Invalid command format '{raw}'. Use <type>:<value> or <type>")
+    cmd_type, value = raw.split(":", 1)
+    cmd_type = cmd_type.strip().lower()
+
+    if cmd_type == "mp3":
+        return cmd_type, value.strip()
+    elif cmd_type == "url":
+        return cmd_type, {"type": "url", "url": value.strip()}
+    elif cmd_type == "alexa_trigger":
+        return cmd_type, {"type": "alexa_trigger"}
+    elif cmd_type == "alexa_say":
+        params = _parse_kv_pairs(value)
+        config = {"type": "alexa_say", "message": params.get("msg", "")}
+        if "device" in params:
+            config["device"] = params["device"]
+        if "lang" in params:
+            config["language"] = params["lang"]
+        return cmd_type, config
+    elif cmd_type == "vlc":
+        return cmd_type, value.strip() if value else ""
+    elif cmd_type == "shutdown_scheduler":
+        return cmd_type, value.strip() if value else ""
+    else:
+        _err(f"Unknown command type '{cmd_type}'. Valid: mp3, url, alexa_trigger, alexa_say, vlc, shutdown_scheduler")
+
+
+def _parse_kv_pairs(s: str) -> Dict[str, str]:
+    """Parse 'key=val,key2=val2' into dict."""
+    result = {}
+    for part in s.split(","):
+        part = part.strip()
+        if "=" in part:
+            k, v = part.split("=", 1)
+            result[k.strip()] = v.strip()
+        elif part:
+            result[part] = ""
+    return result
+
+
+def cmd_list(args) -> None:
+    data = load_devices()
+    if not data["alexa_devices"]:
+        print("No devices configured.")
+        return
+    if args.name:
+        device = find_device(data, args.name)
+        if not device:
+            _err(f"Device '{args.name}' not found")
+        print(json.dumps(device, indent=2, ensure_ascii=False))
+        return
+    print(f"{'Name':<25} {'Type':<10} {'Commands':<30} Members")
+    print("-" * 80)
+    for d in data["alexa_devices"]:
+        cmds = ", ".join(d.get("commands", {}).keys()) if d.get("commands") else "(group)"
+        members = str(len(d.get("members", [])))
+        print(f"{d['name']:<25} {d['type']:<10} {cmds:<30} {members}")
+
+
+def cmd_add(args) -> None:
+    data = load_devices()
+    if find_device(data, args.name):
+        _err(f"Device '{args.name}' already exists")
+
+    device_type = args.type.lower()
+    if device_type not in VALID_TYPES:
+        _err(f"Invalid type '{device_type}'. Valid: {', '.join(sorted(VALID_TYPES))}")
+
+    device: Dict[str, Any] = {
+        "name": args.name,
+        "type": device_type,
+        "commands": {},
+        "members": [],
+    }
+
+    if args.on:
+        cmd_type, cmd_config = parse_command(args.on)
+        device["commands"]["on"] = cmd_config
+    if args.off:
+        cmd_type, cmd_config = parse_command(args.off)
+        device["commands"]["off"] = cmd_config
+
+    if device_type == "group":
+        device["commands"] = {}
+
+    if args.member:
+        for m in args.member:
+            kind = "rest"
+            if ":" in m:
+                kind, mid = m.split(":", 1)
+                if kind not in VALID_MEMBER_KINDS:
+                    _err(f"Invalid member kind '{kind}'. Valid: {', '.join(sorted(VALID_MEMBER_KINDS))}")
+            else:
+                mid = m
+            device["members"].append({"kind": kind, "id": mid})
+
+    # Soft-check alexa_say device names against live Echo list (non-fatal on add).
+    say_refs = _collect_say_device_refs({"alexa_devices": [device]})
+    if say_refs and not getattr(args, "skip_echo", False):
+        echo_devices, fetch_err = _fetch_echo_devices()
+        if fetch_err:
+            print(f"Note: could not verify Echo device names ({fetch_err})")
+        elif echo_devices:
+            for ref in say_refs:
+                status, suggestion = _classify_say_device(ref["configured"], echo_devices)
+                if status != "ok":
+                    print(
+                        f"Warning: alexa_say device '{ref['configured']}' "
+                        f"({ref['where']}) does not match Amazon Echo names."
+                    )
+                    if suggestion:
+                        print(f"  Suggested: '{suggestion}'")
+                    print(f"  Known Echo devices: {', '.join(echo_devices)}")
+                    if suggestion and (
+                        getattr(args, "yes", False)
+                        or _confirm(f"Use '{suggestion}' instead of '{ref['configured']}'?")
+                    ):
+                        _apply_say_device_fix(data=None, ref=ref, new_name=suggestion, device_obj=device)
+                        print(f"  → set to '{suggestion}'")
+                    elif not suggestion:
+                        print("  Run `milumo echo-devices` then re-add with the exact name.")
+
+    data["alexa_devices"].append(device)
+    save_devices(data)
+    print(f"Added device '{args.name}' ({device_type})")
+    if args.push:
+        cmd_push(args)
+
+
+def cmd_rm(args) -> None:
+    data = load_devices()
+    device = find_device(data, args.name)
+    if not device:
+        _err(f"Device '{args.name}' not found")
+    data["alexa_devices"] = [d for d in data["alexa_devices"] if d["name"].lower() != args.name.lower()]
+    save_devices(data)
+    print(f"Removed device '{args.name}'")
+
+
+# ---------------------------------------------------------------------------
+# Echo device name validation (alexa_say target vs Amazon accountName)
+# ---------------------------------------------------------------------------
+
+def _normalize_echo_name(name: str) -> str:
+    return re.sub(r"\s+", " ", (name or "").strip()).lower()
+
+
+def _collect_say_device_refs(data: dict) -> List[Dict[str, Any]]:
+    """
+    Collect every configured alexa_say target device.
+
+    Each ref:
+      configured, where, source ('devices'|'tts_default'),
+      device_index, command (optional), device_obj (optional)
+    """
+    refs: List[Dict[str, Any]] = []
+    for i, d in enumerate(data.get("alexa_devices", [])):
+        name = d.get("name", f"<index {i}>")
+        for cmd_name, cmd_val in (d.get("commands") or {}).items():
+            if not isinstance(cmd_val, dict) or cmd_val.get("type") != "alexa_say":
+                continue
+            configured = (cmd_val.get("device") or "").strip()
+            if not configured:
+                # Empty device → falls back to TTS default_device at runtime
+                refs.append({
+                    "configured": "",
+                    "where": f"devices.json → '{name}' command '{cmd_name}' (uses TTS default_device)",
+                    "source": "devices_default",
+                    "device_index": i,
+                    "command": cmd_name,
+                    "device_obj": d,
+                    "cmd_val": cmd_val,
+                })
+                continue
+            refs.append({
+                "configured": configured,
+                "where": f"devices.json → '{name}' command '{cmd_name}'",
+                "source": "devices",
+                "device_index": i,
+                "command": cmd_name,
+                "device_obj": d,
+                "cmd_val": cmd_val,
+            })
+    return refs
+
+
+def _classify_say_device(
+    configured: str,
+    echo_devices: List[str],
+) -> Tuple[str, Optional[str]]:
+    """
+    Return (status, suggestion).
+
+    status: 'ok' | 'case' | 'alias' | 'missing' | 'empty'
+    """
+    if not configured:
+        return "empty", None
+
+    # Exact match
+    if configured in echo_devices:
+        return "ok", None
+
+    # Alias (e.g. everyone → En todas partes)
+    alias_key = configured.lower()
+    if alias_key in SAY_DEVICE_ALIASES:
+        for candidate in SAY_DEVICE_ALIASES[alias_key]:
+            for echo in echo_devices:
+                if _normalize_echo_name(echo) == _normalize_echo_name(candidate):
+                    return "alias", echo
+            # Prefer first alias that exists case-insensitively among echos
+        # Also try close match against all echos for multi-room groups
+        multi = [e for e in echo_devices if any(
+            k in _normalize_echo_name(e)
+            for k in ("todas", "everywhere", "all devices", "toda la casa", "everywhere")
+        )]
+        if multi:
+            return "alias", multi[0]
+        if SAY_DEVICE_ALIASES[alias_key]:
+            # Suggest preferred even if not listed (user may still want it)
+            preferred = SAY_DEVICE_ALIASES[alias_key][0]
+            close = get_close_matches(preferred, echo_devices, n=1, cutoff=0.4)
+            return "alias", close[0] if close else preferred
+
+    # Case-only mismatch
+    for echo in echo_devices:
+        if _normalize_echo_name(echo) == _normalize_echo_name(configured):
+            return "case", echo
+
+    # Fuzzy match
+    close = get_close_matches(configured, echo_devices, n=3, cutoff=0.55)
+    if close:
+        # Prefer higher ratio
+        best = max(close, key=lambda e: SequenceMatcher(None, configured.lower(), e.lower()).ratio())
+        return "missing", best
+
+    return "missing", None
+
+
+def _apply_say_device_fix(
+    data: Optional[dict],
+    ref: Dict[str, Any],
+    new_name: str,
+    device_obj: Optional[dict] = None,
+) -> None:
+    """Write corrected device name into devices.json structure or a lone device_obj."""
+    target = device_obj or ref.get("device_obj")
+    cmd_val = ref.get("cmd_val")
+    if target is not None and cmd_val is not None:
+        cmd_val["device"] = new_name
+        return
+    if data is None:
+        return
+    # Fallback by index
+    idx = ref.get("device_index")
+    cmd = ref.get("command")
+    if idx is None or cmd is None:
+        return
+    devices = data.get("alexa_devices") or []
+    if 0 <= idx < len(devices):
+        cmds = devices[idx].get("commands") or {}
+        if cmd in cmds and isinstance(cmds[cmd], dict):
+            cmds[cmd]["device"] = new_name
+
+
+def _fetch_echo_devices_local() -> Tuple[List[str], Optional[str]]:
+    """Use AlexaTTSManager + cookie on this machine."""
+    try:
+        # Import from project root
+        if str(PROJECT_DIR) not in sys.path:
+            sys.path.insert(0, str(PROJECT_DIR))
+        from alexa_tts_manager import AlexaTTSManager  # type: ignore
+    except Exception as e:
+        return [], f"AlexaTTSManager import failed: {e}"
+
+    try:
+        mgr = AlexaTTSManager(
+            config_path=TTS_CONFIG_FILE if TTS_CONFIG_FILE.exists() else None,
+            script_path=PROJECT_DIR / "scripts" / "alexa-tts" / "speak.js",
+        )
+        if not mgr.is_available():
+            status = mgr.get_status()
+            return [], (
+                "Alexa TTS not available locally "
+                f"(enabled={status.get('configured')}, "
+                f"cookie={status.get('cookie_present')}, "
+                f"node={status.get('node_installed')})"
+            )
+        result = mgr.list_devices(timeout=90)
+        if not result.get("success"):
+            return [], result.get("error") or "list_devices failed"
+        return list(result.get("devices") or []), None
+    except Exception as e:
+        return [], str(e)
+
+
+def _fetch_echo_devices_from_pi() -> Tuple[List[str], Optional[str]]:
+    """Query the bridge on the Pi: GET /alexa/say/devices."""
+    cmd = (
+        "curl -s --max-time 90 http://127.0.0.1:8081/alexa/say/devices"
+    )
+    try:
+        result = _run_ssh(cmd, timeout=100)
+    except subprocess.TimeoutExpired:
+        return [], "Pi SSH/curl timed out while listing Echo devices"
+    except Exception as e:
+        return [], f"Pi SSH failed: {e}"
+
+    if result.returncode != 0:
+        err = (result.stderr or result.stdout or "").strip()
+        return [], f"Pi SSH failed: {err or result.returncode}"
+
+    raw = (result.stdout or "").strip()
+    if not raw:
+        return [], "Empty response from Pi /alexa/say/devices"
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return [], f"Non-JSON response from Pi: {raw[:200]}"
+
+    if not payload.get("success"):
+        return [], payload.get("error") or "Pi list_devices unsuccessful"
+    return list(payload.get("devices") or []), None
+
+
+def _fetch_echo_devices() -> Tuple[List[str], Optional[str]]:
+    """
+    Prefer local cookie/TTS manager; fall back to the Pi API.
+    Returns (devices, error_message_if_failed).
+    """
+    devices, err = _fetch_echo_devices_local()
+    if devices:
+        return devices, None
+    local_err = err
+    devices, err = _fetch_echo_devices_from_pi()
+    if devices:
+        return devices, None
+    parts = [p for p in (local_err, err) if p]
+    return [], " | ".join(parts) if parts else "Could not list Echo devices"
+
+
+def _prompt_pick_echo_device(
+    configured: str,
+    echo_devices: List[str],
+    suggestion: Optional[str],
+    where: str,
+    kind: str,
+) -> Optional[str]:
+    """
+    Interactive picker. Returns the chosen name, or None to leave unchanged.
+    """
+    print()
+    print(f"Discrepancy ({kind}): {where}")
+    print(f"  Configured: '{configured or '(empty — uses default_device)'}'")
+    if suggestion:
+        print(f"  Suggested:  '{suggestion}'")
+    print("  Amazon Echo devices:")
+    for i, name in enumerate(echo_devices, 1):
+        mark = " ← suggested" if suggestion and name == suggestion else ""
+        print(f"    {i:2d}. {name}{mark}")
+    print("     s. skip (leave as-is)")
+    print("     q. quit fixing")
+
+    while True:
+        raw = input("  Fix to [number / exact name / s / q]: ").strip()
+        if not raw:
+            if suggestion:
+                return suggestion
+            continue
+        low = raw.lower()
+        if low in ("s", "skip", "n", "no"):
+            return None
+        if low in ("q", "quit"):
+            return "__quit__"
+        if raw.isdigit():
+            idx = int(raw)
+            if 1 <= idx <= len(echo_devices):
+                return echo_devices[idx - 1]
+            print(f"  Enter 1–{len(echo_devices)}")
+            continue
+        # Accept exact name if it exists, or case-insensitive
+        if raw in echo_devices:
+            return raw
+        for echo in echo_devices:
+            if _normalize_echo_name(echo) == _normalize_echo_name(raw):
+                return echo
+        if suggestion and _normalize_echo_name(raw) == _normalize_echo_name(suggestion):
+            return suggestion
+        print("  Not a known Echo device. Pick a number or type the exact name.")
+
+
+def _check_and_fix_echo_names(
+    data: dict,
+    *,
+    auto_yes: bool = False,
+    skip_echo: bool = False,
+) -> Tuple[List[str], bool]:
+    """
+    Compare configured alexa_say / default_device names to Amazon Echo list.
+
+    Returns (issue_messages, changed).
+    """
+    if skip_echo:
+        return [], False
+
+    refs = _collect_say_device_refs(data)
+    tts_cfg = load_tts_config()
+    default_device = ""
+    if tts_cfg:
+        default_device = (tts_cfg.get("default_device") or "").strip()
+        if default_device:
+            refs.append({
+                "configured": default_device,
+                "where": "alexa_tts.json → default_device",
+                "source": "tts_default",
+                "device_index": None,
+                "command": None,
+                "device_obj": None,
+                "cmd_val": None,
+            })
+
+    if not refs:
+        return [], False
+
+    print("Checking alexa_say targets against Amazon Echo device names...")
+    echo_devices, fetch_err = _fetch_echo_devices()
+    if fetch_err or not echo_devices:
+        msg = fetch_err or "no devices returned"
+        print(f"  ⚠ Could not fetch Echo devices ({msg})")
+        print("  Skipping Echo name check. Use `milumo echo-devices` once TTS works.")
+        return [], False
+
+    print(f"  Found {len(echo_devices)} Echo device(s) on Amazon account")
+
+    issues: List[str] = []
+    changed_devices = False
+    changed_tts = False
+    # De-dupe prompts by (source, configured) while still applying to all refs
+    pending: List[Dict[str, Any]] = []
+    for ref in refs:
+        configured = ref["configured"]
+        # Resolve empty → default_device for classification
+        check_name = configured or default_device
+        if not check_name and ref["source"] == "devices_default":
+            issues.append(
+                f"{ref['where']}: no device and no default_device in alexa_tts.json"
+            )
+            continue
+        status, suggestion = _classify_say_device(check_name, echo_devices)
+        if status == "ok":
+            continue
+        kind_label = {
+            "case": "case mismatch",
+            "alias": "alias / pseudo-name",
+            "missing": "unknown Echo name",
+            "empty": "empty device",
+        }.get(status, status)
+        issues.append(
+            f"{ref['where']}: '{configured or check_name}' ({kind_label})"
+            + (f" → suggest '{suggestion}'" if suggestion else "")
+        )
+        pending.append({**ref, "status": status, "suggestion": suggestion, "check_name": check_name})
+
+    if not pending:
+        print("  ✓ All alexa_say / default_device names match Amazon Echo names")
+        return [], False
+
+    print(f"\nFound {len(pending)} Echo name discrepancy(ies):")
+    for item in pending:
+        print(f"  - {item['where']}")
+        print(f"      '{item['check_name']}' ({item['status']})"
+              + (f" → '{item['suggestion']}'" if item.get("suggestion") else ""))
+
+    if not sys.stdin.isatty() and not auto_yes:
+        print("\nNon-interactive session: re-run with -y to auto-apply suggestions,")
+        print("or run interactively to pick Echo names.")
+        return issues, False
+
+    # Apply fixes
+    for item in pending:
+        suggestion = item.get("suggestion")
+        check_name = item["check_name"]
+        chosen: Optional[str] = None
+
+        if auto_yes and suggestion:
+            chosen = suggestion
+            print(f"\nAuto-fix: {item['where']}")
+            print(f"  '{check_name}' → '{chosen}'")
+        else:
+            chosen = _prompt_pick_echo_device(
+                configured=check_name,
+                echo_devices=echo_devices,
+                suggestion=suggestion,
+                where=item["where"],
+                kind=item["status"],
+            )
+            if chosen == "__quit__":
+                print("Stopped fixing remaining discrepancies.")
+                break
+            if chosen is None:
+                print("  Skipped.")
+                continue
+
+        if item["source"] == "tts_default":
+            if tts_cfg is None:
+                print("  Cannot update missing alexa_tts.json")
+                continue
+            tts_cfg["default_device"] = chosen
+            save_tts_config(tts_cfg)
+            default_device = chosen
+            changed_tts = True
+            print(f"  ✓ default_device set to '{chosen}'")
+        elif item["source"] in ("devices", "devices_default"):
+            _apply_say_device_fix(data, item, chosen)
+            # If it was empty, set explicit device
+            cmd_val = item.get("cmd_val")
+            if cmd_val is not None:
+                cmd_val["device"] = chosen
+            changed_devices = True
+            print(f"  ✓ updated to '{chosen}'")
+
+    if changed_devices:
+        save_devices(data)
+
+    changed = changed_devices or changed_tts
+
+    # Recompute remaining issues after fixes
+    remaining: List[str] = []
+    for ref in _collect_say_device_refs(data):
+        configured = ref["configured"]
+        check_name = configured or default_device
+        if not check_name:
+            remaining.append(f"{ref['where']}: still empty")
+            continue
+        status, suggestion = _classify_say_device(check_name, echo_devices)
+        if status != "ok":
+            remaining.append(
+                f"{ref['where']}: '{check_name}' still {status}"
+                + (f" (try '{suggestion}')" if suggestion else "")
+            )
+    if tts_cfg:
+        dd = (tts_cfg.get("default_device") or "").strip()
+        if dd:
+            status, suggestion = _classify_say_device(dd, echo_devices)
+            if status != "ok":
+                remaining.append(
+                    f"alexa_tts.json default_device: '{dd}' still {status}"
+                    + (f" (try '{suggestion}')" if suggestion else "")
+                )
+
+    return remaining, changed
+
+
+def cmd_validate(args) -> None:
+    data = load_devices()
+    warnings: List[str] = []
+    errors = validate_devices_config(data, warnings=warnings)
+
+    if errors:
+        print(f"Found {len(errors)} structural issue(s):")
+        for e in errors:
+            print(f"  - {e}")
+    else:
+        print(f"✓ {len(data['alexa_devices'])} devices — structure looks good")
+        direct_tuya = [
+            d for d in data['alexa_devices'] if d.get('tuya_device_id')
+        ]
+        excluded = [
+            d for d in data['alexa_devices'] if d.get('alexa_exclude') is True
+        ]
+        trigger_only = [
+            d for d in data['alexa_devices']
+            if any(
+                isinstance(command, dict) and command.get('type') == 'alexa_trigger'
+                for command in d.get('commands', {}).values()
+            )
+        ]
+        print(
+            f"  Tuya direct: {len(direct_tuya)} | "
+            f"Alexa-excluded: {len(excluded)} | "
+            f"trigger-capable: {len(trigger_only)}"
+        )
+
+    if warnings:
+        print(f"\n{len(warnings)} configuration warning(s):")
+        for warning in warnings:
+            print(f"  - {warning}")
+
+    # Echo target-name check (the discrepancy that broke Llego Paquete)
+    echo_issues, _changed = _check_and_fix_echo_names(
+        data,
+        auto_yes=bool(getattr(args, "yes", False)),
+        skip_echo=bool(getattr(args, "skip_echo", False)),
+    )
+    if echo_issues:
+        print(f"\n{len(echo_issues)} Echo name issue(s) remain:")
+        for e in echo_issues:
+            print(f"  - {e}")
+        sys.exit(1)
+
+    # Tuya automation rules (config/automations.json)
+    if AUTOMATIONS_FILE.exists():
+        auto_echo = None
+        if not getattr(args, "skip_echo", False):
+            print("Checking Tuya automation alexa targets against Amazon Echo names...")
+            auto_echo, fetch_err = _fetch_echo_devices()
+            if fetch_err or not auto_echo:
+                auto_echo = None
+                print(f"  ⚠ Could not fetch Echo devices ({fetch_err or 'none returned'}); skipping")
+            else:
+                print(f"  Found {len(auto_echo)} Echo device(s)")
+        auto_errors, auto_warnings = _validate_automations_file(AUTOMATIONS_FILE, echo_devices=auto_echo)
+        if auto_errors or auto_warnings:
+            print(f"\nTuya automations ({AUTOMATIONS_FILE}):")
+            for e in auto_errors:
+                print(f"  ✗ {e}")
+            for w in auto_warnings:
+                print(f"  ⚠ {w}")
+        else:
+            print(f"\n✓ Tuya automations ({AUTOMATIONS_FILE}): structure OK")
+        if auto_errors:
+            errors.extend(auto_errors)
+    else:
+        print("\nNo local config/automations.json — run `milumo automations get` or "
+              "`milumo automations pull` to inspect the Pi's rules.")
+
+    if errors:
+        sys.exit(1)
+
+    print("✓ Validation passed")
+
+
+def cmd_echo_devices(args) -> None:
+    """List Echo device names Amazon exposes for TTS."""
+    print("Fetching Echo devices from Amazon (cookie / Pi)...")
+    devices, err = _fetch_echo_devices()
+    if err and not devices:
+        _err(err)
+    if err:
+        print(f"Note: {err}")
+    if not devices:
+        _err("No Echo devices returned")
+    print(f"{len(devices)} device(s):")
+    for name in devices:
+        print(f"  - {name}")
+    tts = load_tts_config()
+    if tts and tts.get("default_device"):
+        dd = tts["default_device"]
+        status, suggestion = _classify_say_device(dd, devices)
+        if status == "ok":
+            print(f"\ndefault_device '{dd}' matches Amazon ✓")
+        else:
+            print(f"\ndefault_device '{dd}' does NOT match Amazon ({status})")
+            if suggestion:
+                print(f"  Suggested: '{suggestion}'")
+            if not getattr(args, "yes", False):
+                if _confirm(f"Update default_device to '{suggestion or 'picked name'}'?"):
+                    chosen = suggestion
+                    if not chosen:
+                        chosen = _prompt_pick_echo_device(
+                            dd, devices, suggestion, "alexa_tts.json default_device", status
+                        )
+                        if chosen in (None, "__quit__"):
+                            return
+                    tts["default_device"] = chosen
+                    save_tts_config(tts)
+            elif suggestion:
+                tts["default_device"] = suggestion
+                save_tts_config(tts)
+                print(f"  Auto-fixed to '{suggestion}'")
+
+
+def _pi_ssh_user() -> str:
+    return os.environ.get("RASPBERRY_USER") or os.environ.get("PI_USER") or "pi"
+
+
+def _pi_ssh_host() -> str:
+    return os.environ.get("RASPBERRY_HOST") or os.environ.get("PI_HOST") or "raspberrypi.local"
+
+
+def _pi_password() -> str:
+    return os.environ.get("RASPBERRY_PASSWORD") or os.environ.get("PI_PASSWORD") or ""
+
+
+def _pi_target() -> str:
+    return f"{_pi_ssh_user()}@{_pi_ssh_host()}"
+
+
+def _scp_target() -> str:
+    return f"{_pi_target()}:~/MiLumoHomeKit/config/devices.json"
+
+
+def _run_scp(src: str, dst: str, timeout: int = 15) -> subprocess.CompletedProcess:
+    pw = _pi_password()
+    if pw:
+        if not shutil.which("sshpass"):
+            _err("sshpass required. Install: brew install hudochenkov/sshpass/sshpass")
+        return subprocess.run(
+            ["sshpass", "-p", pw, "scp", "-o", "StrictHostKeyChecking=no", src, dst],
+            capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(
+        ["scp", "-o", "StrictHostKeyChecking=no", src, dst],
+        capture_output=True, text=True, timeout=timeout)
+
+
+def _run_ssh(command: str, timeout: int = 30) -> subprocess.CompletedProcess:
+    pw = _pi_password()
+    if pw:
+        return subprocess.run(
+            ["sshpass", "-p", pw, "ssh", "-o", "StrictHostKeyChecking=no",
+             _pi_target(), command],
+            capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(
+        ["ssh", "-o", "StrictHostKeyChecking=no", _pi_target(), command],
+        capture_output=True, text=True, timeout=timeout)
+
+
+def _check_sshpass() -> bool:
+    return shutil.which("sshpass") is not None
+
+
+def _confirm(prompt: str) -> bool:
+    resp = input(f"{prompt} [y/N]: ").strip().lower()
+    return resp in ("y", "yes")
+
+
+def _automations_api_url() -> str:
+    """Base /automations REST endpoint on the Pi (management token required)."""
+    base = os.environ.get("MILUMO_URL") or f"http://{_pi_ssh_host()}:8081"
+    return base.rstrip("/") + "/automations"
+
+
+def _management_token() -> str:
+    token = os.environ.get("MILUMO_MANAGEMENT_TOKEN") or os.environ.get("MILUMO_TOKEN")
+    if token:
+        return token
+    env_file = PROJECT_DIR / "config" / "milumo.env"
+    if env_file.exists():
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith("MILUMO_MANAGEMENT_TOKEN="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    # Fallback: the Pi is the source of truth for secrets.
+    try:
+        result = _run_ssh(
+            "grep '^MILUMO_MANAGEMENT_TOKEN=' ~/MiLumoHomeKit/config/milumo.env "
+            "| head -1 | cut -d= -f2",
+            timeout=20,
+        )
+    except Exception:
+        return ""
+    if result.returncode == 0:
+        token = (result.stdout or "").strip().strip('"').strip("'")
+        if token:
+            return token
+    return ""
+
+
+def _api_request(method: str, url: str, payload: Optional[dict] = None) -> Dict[str, Any]:
+    """HTTP helper against the management API (uses urllib, no extra deps)."""
+    import urllib.error
+    import urllib.request
+
+    token = _management_token()
+    if not token:
+        _err("No management token found. Set MILUMO_MANAGEMENT_TOKEN (or MILUMO_TOKEN) env var.")
+    headers = {"Authorization": f"Bearer {token}"}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            detail = json.loads(body).get("error") or body
+        except json.JSONDecodeError:
+            detail = body or str(exc)
+        _err(f"API {method} {url} failed ({exc.code}): {detail}")
+    except Exception as exc:
+        _err(f"API {method} {url} failed: {exc}")
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        _err(f"API {method} {url} returned non-JSON: {raw[:200]}")
+        return {}
+
+
+def _validate_automations_file(
+    path: Path, echo_devices: Optional[List[str]] = None
+) -> Tuple[List[str], List[str]]:
+    """Validate a config/automations.json file.
+
+    Returns (errors, warnings). Passing the live Amazon Echo list enables the
+    ``alexa.device`` name check; ``None`` skips it.
+    """
+    errors: List[str] = []
+    warnings: List[str] = []
+    if not path.exists():
+        errors.append(f"{path} not found")
+        return errors, warnings
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        errors.append(f"{path}: invalid JSON: {exc}")
+        return errors, warnings
+    if not isinstance(config, dict):
+        errors.append(f"{path}: top level must be a JSON object")
+        return errors, warnings
+
+    try:
+        if float(config.get("poll_interval_seconds", 5)) <= 0:
+            errors.append("poll_interval_seconds must be greater than zero")
+    except (TypeError, ValueError):
+        errors.append("poll_interval_seconds must be a number")
+
+    automations = config.get("automations", [])
+    if not isinstance(automations, list):
+        errors.append("'automations' must be a list")
+        return errors, warnings
+
+    for index, rule in enumerate(automations):
+        label = f"automations[{index}]"
+        if not isinstance(rule, dict):
+            errors.append(f"{label} must be an object")
+            continue
+        if rule.get("enabled") is False:
+            continue
+        name = rule.get("name")
+        if not isinstance(name, str) or not name.strip():
+            errors.append(f"{label}.name is required")
+        for field in ("device_id", "datapoint", "value"):
+            if not isinstance(rule.get(field), str) or not rule[field].strip():
+                errors.append(f"{label}.{field} is required for enabled rules")
+
+        ntfy = rule.get("ntfy")
+        if ntfy is not None:
+            if not isinstance(ntfy, dict):
+                errors.append(f"{label}.ntfy must be an object")
+            else:
+                if not isinstance(ntfy.get("message"), str) or not ntfy["message"].strip():
+                    errors.append(f"{label}.ntfy.message is required")
+                topic = ntfy.get("topic")
+                if topic is not None and (not isinstance(topic, str) or not topic.strip()):
+                    warnings.append(
+                        f"{label}.ntfy.topic should be a non-empty string (e.g. 'casa')"
+                    )
+
+        alexa = rule.get("alexa")
+        if alexa is not None:
+            if not isinstance(alexa, dict):
+                errors.append(f"{label}.alexa must be an object")
+            else:
+                if not isinstance(alexa.get("text"), str) or not alexa["text"].strip():
+                    errors.append(f"{label}.alexa.text is required")
+                device = alexa.get("device")
+                if device and echo_devices:
+                    status, suggestion = _classify_say_device(device, echo_devices)
+                    if status == "missing":
+                        warnings.append(
+                            f"{label}.alexa.device '{device}' does not match any Echo "
+                            f"(suggestion: '{suggestion}')"
+                        )
+                    elif status == "case":
+                        warnings.append(
+                            f"{label}.alexa.device '{device}' differs from Amazon only by "
+                            f"case (use '{suggestion}')"
+                        )
+                    elif status == "alias":
+                        warnings.append(
+                            f"{label}.alexa.device '{device}' is an alias — use "
+                            f"'{suggestion}' to broadcast to all Echos"
+                        )
+    return errors, warnings
+
+
+def cmd_automations_get(args) -> None:
+    """Show the Pi's automation config + monitor status via the management API."""
+    payload = _api_request("GET", _automations_api_url())
+    if not payload.get("success"):
+        _err(payload.get("error") or "GET /automations failed")
+    config = payload.get("config") or {}
+    monitor = payload.get("monitor") or {}
+    print(json.dumps(config, indent=2, ensure_ascii=False))
+    print(f"\nmonitor: running={monitor.get('running')} rules_loaded={monitor.get('rules_loaded')}")
+
+
+def cmd_automations_put(args) -> None:
+    """Validate a local file, upload it to the Pi and reload rules live."""
+    path = Path(args.file)
+    if not path.exists():
+        _err(f"{path} not found")
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        _err(f"Invalid JSON in {path}: {exc}")
+    errors, warnings = _validate_automations_file(path)
+    if errors:
+        _err("; ".join(errors))
+    for warning in warnings:
+        print(f"warning: {warning}")
+    if not args.yes and not _confirm(f"Upload {path.name} to the Pi and reload rules live?"):
+        print("Cancelled.")
+        return
+    payload = _api_request("PUT", _automations_api_url(), payload=config)
+    if not payload.get("success"):
+        _err(payload.get("error") or "PUT /automations failed")
+    print(payload.get("message") or "Saved and reloaded on the Pi.")
+    print("Next: `milumo automations get` to confirm rules_loaded.")
+
+
+def cmd_automations_pull(args) -> None:
+    """Copy the Pi's automations.json (source of truth) to local."""
+    tmp = "/tmp/milumo_pulled_automations.json"
+    result = _run_scp(f"{_pi_target()}:~/MiLumoHomeKit/config/automations.json", tmp)
+    if result.returncode != 0:
+        _err(f"Failed to pull automations.json from Pi: {result.stderr.strip()}")
+    if not Path(tmp).exists():
+        _err("Failed to pull automations.json from Pi")
+    if not args.yes and not _confirm("Overwrite local config/automations.json with the Pi's version?"):
+        print("Cancelled.")
+        Path(tmp).unlink(missing_ok=True)
+        return
+    AUTOMATIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(tmp, str(AUTOMATIONS_FILE))
+    print(f"Saved Pi's automations.json to {AUTOMATIONS_FILE}")
+
+
+def cmd_automations_diff(args) -> None:
+    """Diff local vs Pi automations.json."""
+    tmp = "/tmp/milumo_pulled_automations.json"
+    result = _run_scp(f"{_pi_target()}:~/MiLumoHomeKit/config/automations.json", tmp)
+    if result.returncode != 0 or not Path(tmp).exists():
+        Path(tmp).unlink(missing_ok=True)
+        _err("Failed to fetch automations.json from Pi")
+    if not AUTOMATIONS_FILE.exists():
+        print("No local automations.json. Pi's version:")
+        print(Path(tmp).read_text(encoding="utf-8"))
+        Path(tmp).unlink(missing_ok=True)
+        return
+    result = subprocess.run(
+        ["diff", "-u", str(AUTOMATIONS_FILE), tmp], capture_output=True, text=True
+    )
+    Path(tmp).unlink(missing_ok=True)
+    if result.returncode == 0:
+        print("✓ No differences")
+    else:
+        print(result.stdout)
+
+
+def cmd_push(args) -> None:
+    if not DEVICES_FILE.exists():
+        _err(f"{DEVICES_FILE} not found")
+    if not args.yes and not _confirm("Push devices.json to Pi?"):
+        print("Cancelled.")
+        return
+
+    result = _run_scp(str(DEVICES_FILE), _scp_target())
+    if result.returncode != 0:
+        _err(f"SCP failed: {result.stderr.strip()}")
+    print("Copied devices.json to Pi.")
+
+    if args.restart:
+        print("Restarting milumohomekit service...")
+        r = _run_ssh("sudo systemctl restart milumohomekit")
+        if r.returncode != 0:
+            _err(f"Restart failed: {r.stderr.strip()}")
+        print("Service restarted.")
+    else:
+        print("Restart the bridge manually:")
+        print("  milumo push --restart")
+
+
+def cmd_pull(args) -> None:
+    tmp = "/tmp/milumo_pulled_devices.json"
+    result = _run_scp(f"{_pi_target()}:~/MiLumoHomeKit/config/devices.json", tmp)
+
+    if result.returncode != 0:
+        _err(f"Failed to pull from Pi: {result.stderr.strip()}")
+
+    pi_data = json.loads(Path(tmp).read_text())
+    Path(tmp).unlink(missing_ok=True)
+    local_data = load_devices()
+    pi_names = {d["name"].lower() for d in pi_data["alexa_devices"]}
+    local_names = {d["name"].lower() for d in local_data["alexa_devices"]}
+
+    only_on_pi = pi_names - local_names
+    only_local = local_names - pi_names
+    print(f"Pi has {len(pi_data['alexa_devices'])} devices, local has {len(local_data['alexa_devices'])}")
+    if only_on_pi:
+        print(f"Only on Pi: {', '.join(sorted(only_on_pi))}")
+    if only_local:
+        print(f"Only local: {', '.join(sorted(only_local))}")
+
+    if pi_names == local_names and pi_data == local_data:
+        print("✓ Local and Pi are identical")
+        return
+
+    if not args.yes and not _confirm("Overwrite local with Pi's version?"):
+        print("Cancelled.")
+        return
+    save_devices(pi_data)
+    print("Local overwritten with Pi's version.")
+
+
+def cmd_diff(args) -> None:
+    tmp = "/tmp/milumo_pulled_devices.json"
+    result = _run_scp(f"{_pi_target()}:~/MiLumoHomeKit/config/devices.json", tmp)
+
+    if result.returncode != 0:
+        _err(f"Failed to fetch devices.json from Pi")
+    if not Path(tmp).exists():
+        _err("Failed to fetch devices.json from Pi")
+    result = subprocess.run(["diff", "-u", str(DEVICES_FILE), tmp], capture_output=True, text=True)
+    Path(tmp).unlink(missing_ok=True)
+    if result.returncode == 0:
+        print("✓ No differences")
+    else:
+        print(result.stdout)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="MiLumoHomeKit Device Manager")
+    parser.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompts / auto-apply Echo name fixes")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # list
+    p_list = sub.add_parser("list", help="List devices or show device details")
+    p_list.add_argument("name", nargs="?", help="Device name (optional)")
+
+    # add
+    p_add = sub.add_parser("add", help="Add a device")
+    p_add.add_argument("name", help="Device name")
+    p_add.add_argument("--type", "-t", required=True, choices=sorted(VALID_TYPES), help="Device type")
+    p_add.add_argument("--on", help="ON command (e.g. alexa_say:msg=avisa cena,device=everyone)")
+    p_add.add_argument("--off", help="OFF command")
+    p_add.add_argument("--member", "-m", action="append", help="Group member [kind:]name (repeatable)")
+    p_add.add_argument("--push", action="store_true", help="Push to Pi after adding")
+    p_add.add_argument("--restart", action="store_true", help="Restart bridge after push")
+    p_add.add_argument(
+        "--skip-echo",
+        action="store_true",
+        help="Skip checking alexa_say device names against Amazon Echo list",
+    )
+    p_add.add_argument(
+        "--yes", "-y", action="store_true", help="Auto-apply Echo name suggestions"
+    )
+
+    # rm
+    p_rm = sub.add_parser("rm", help="Remove a device")
+    p_rm.add_argument("name", help="Device name")
+
+    # validate
+    p_val = sub.add_parser(
+        "validate",
+        help="Validate devices.json and check alexa_say Echo names",
+    )
+    p_val.add_argument(
+        "--skip-echo",
+        action="store_true",
+        help="Skip live Amazon Echo name check",
+    )
+    p_val.add_argument(
+        "--yes", "-y", action="store_true",
+        help="Auto-apply suggested Echo name fixes without prompting",
+    )
+
+    # echo-devices
+    p_echo = sub.add_parser(
+        "echo-devices",
+        help="List Echo names from Amazon TTS and check default_device",
+    )
+    p_echo.add_argument(
+        "--yes", "-y", action="store_true",
+        help="Auto-fix default_device if it mismatches",
+    )
+
+    # push
+    p_push = sub.add_parser("push", help="Push devices.json to Pi")
+    p_push.add_argument("--restart", action="store_true", help="Restart bridge after push")
+
+    # pull
+    p_pull = sub.add_parser("pull", help="Pull devices.json from Pi")
+
+    # diff
+    p_diff = sub.add_parser("diff", help="Diff local vs Pi devices.json")
+
+    # automations
+    p_auto = sub.add_parser(
+        "automations",
+        help="Manage Tuya automation rules (config/automations.json)",
+    )
+    auto_sub = p_auto.add_subparsers(dest="auto_action", required=True)
+    p_auto_get = auto_sub.add_parser(
+        "get", help="Show the Pi's automation config + monitor status (via API)"
+    )
+    p_auto_put = auto_sub.add_parser(
+        "put", help="Upload a local automations.json to the Pi and reload live"
+    )
+    p_auto_put.add_argument(
+        "file", nargs="?", default=str(AUTOMATIONS_FILE),
+        help="Path to JSON file (default: config/automations.json)",
+    )
+    p_auto_pull = auto_sub.add_parser(
+        "pull", help="Copy the Pi's automations.json to local"
+    )
+    p_auto_diff = auto_sub.add_parser(
+        "diff", help="Diff local vs Pi automations.json"
+    )
+
+    args = parser.parse_args()
+    # Parent-level -y (milumo -y validate) should also enable auto-apply.
+    # Subcommands define their own --yes; merge with parent flag when present.
+    if not hasattr(args, "yes"):
+        args.yes = False
+
+    if args.command == "list":
+        cmd_list(args)
+    elif args.command == "add":
+        cmd_add(args)
+    elif args.command == "rm":
+        cmd_rm(args)
+    elif args.command == "validate":
+        cmd_validate(args)
+    elif args.command == "echo-devices":
+        cmd_echo_devices(args)
+    elif args.command == "push":
+        cmd_push(args)
+    elif args.command == "pull":
+        cmd_pull(args)
+    elif args.command == "diff":
+        cmd_diff(args)
+    elif args.command == "automations":
+        if args.auto_action == "get":
+            cmd_automations_get(args)
+        elif args.auto_action == "put":
+            cmd_automations_put(args)
+        elif args.auto_action == "pull":
+            cmd_automations_pull(args)
+        elif args.auto_action == "diff":
+            cmd_automations_diff(args)
+
+
+if __name__ == "__main__":
+    main()

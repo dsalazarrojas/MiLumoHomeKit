@@ -28,7 +28,7 @@ MiLumoHomeKit employs a dual-approach to bridge different smart home ecosystems 
 
 1.  **Philips Hue**: It communicates directly with the Philips Hue bridge over your local network using the official Hue API. It discovers all lights and mirrors their state in HomeKit, allowing for real-time control and status updates.
 
-2.  **Voice Assistant Devices**: For devices controlled by Alexa, Google Home, or others, the bridge uses a clever workaround. It plays pre-recorded MP3 files of voice commands (e.g., "Alexa, turn on the living room TV" or "Hey Google, set the thermostat to 22 degrees") through a speaker connected to the Raspberry Pi. The respective voice assistant hears these commands and executes them. This method allows for the control of any device that can be controlled by a voice command.
+2.  **Voice Assistant Devices**: Legacy devices can use pre-recorded MP3 or Alexa trigger commands. Tuya datapoint devices can instead be controlled directly by the Tuya Cloud API from HomeKit/Siri, avoiding the audio and duplicate-device workaround. Set `alexa_exclude: true` for those MiLumo definitions so Alexa uses the native Tuya device it already discovers; trigger endpoints remain available for excluded devices that use `alexa_trigger`.
 
 The entire system is managed by a central Python application that runs as a service on your Raspberry Pi, ensuring it's always available.
 
@@ -159,6 +159,11 @@ Alexa devices are configured in `config/devices.json`. You need to create this f
 - **`type`**: The type of accessory to create in HomeKit. Supported types are `light`, `switch`, `fan`, and `tv`.
 - **`commands`**: A dictionary mapping actions (`on`, `off`) to the MP3 file that should be played for that action.
 
+For a computer controlled as an entertainment device, use `type: "tv"` and
+add a `channels` map. Each channel contains a numeric key, a speech-friendly
+`name`, and a URL command. Default Browser can generate and import this map
+from its **Remote Control...** menu; see [Default Browser remote channels](docs/device-drivers.md#default-browser-remote-channels).
+
 For Alexa-only devices that you want Siri to control without MP3 playback, commands can also use Alexa trigger events:
 
 ```json
@@ -217,15 +222,169 @@ The project includes several shell scripts to simplify management:
 
 ## REST API Documentation
 
+### Security and remote access
+
+The API binds to `127.0.0.1` by default. Set `MILUMO_API_HOST=0.0.0.0` and
+`MILUMO_MANAGEMENT_TOKEN` before
+binding it to a LAN interface; management requests must then include
+`Authorization: Bearer <token>`. Cloudflare may expose Alexa, OAuth, and
+(optional) Tampermonkey paths under `/tm/<secret>/` — not open management
+routes. See [device drivers and secure deployment](docs/device-drivers.md)
+for VLC and ShutdownScheduler configuration.
+
+### Tampermonkey userscripts (optional)
+
+Same Flask process and tunnel; no extra service. Configure `TM_SCRIPTS_TOKEN`
+and `TM_PUBLIC_BASE_URL` in `config/milumo.env`, put `.user.js` files in
+`userscripts/` (or run `./sync_userscripts_to_pi.sh` from a Mac), then:
+
+- `GET /tm/<token>/` — list scripts
+- `GET /tm/<token>/scripts/<name>.user.js` — install / auto-update URL
+- `GET /tm/<token>/export.zip` — import all scripts in Tampermonkey (Utilities → Import from file)
+
+Details: [userscripts/README.md](userscripts/README.md).
+
+To create and configure the management token on the Pi, run:
+
+```bash
+./create_token.sh
+```
+
+For the two-role setup, run `./create_role_tokens.sh` once on the Pi. It
+creates an administrator token and an operator token, enables LAN access, and
+sets the operator default to `read,control`. The administrator can rotate the
+operator token, change its permissions, and generate a separate automation
+token from the homepage. The script also creates a dedicated voice token. The
+automation token is limited to `POST /notify` and `POST /alexa/say` for event
+scripts. The voice token is limited to device/Hue reads and control commands
+for the Raspberry Pi voice gateway.
+
+Example event-script calls:
+
+```bash
+curl -X POST http://raspberrypi.local:8081/notify \
+  -H "Authorization: Bearer $MILUMO_AUTOMATION_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"MiLumo","message":"Package arrived"}'
+
+curl -X POST http://raspberrypi.local:8081/alexa/say \
+  -H "Authorization: Bearer $MILUMO_AUTOMATION_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"Package arrived","device":"En todas partes"}'
+```
+
+The configured MiLumo devices named `Llego Paquete`, `Avisa Cena`, and
+`Quieres Ver` use the internal `alexa_say` handler, so they do not need or
+store the automation token. Add the bearer header only to external scripts
+that make HTTP requests to `/notify` or `/alexa/say`.
+
+The script safely detects an existing token, updates `config/milumo.env`,
+restarts the service, and prints the matching iOS, macOS, and Apple Watch setup
+instructions.
+
+### Voice gateway token
+
+The optional `MILUMO_VOICE_TOKEN` is intended for a local voice gateway such
+as the Raspberry Pi service in the sibling `computerVoice` project. It permits
+only device/Hue reads and device/Hue control commands:
+
+- `GET /status`
+- `GET /alexa-devices`
+- `POST /alexa-devices/<device>/command`
+- `GET /hue-lights` and `GET /hue-lights/<id>`
+- `POST /hue-lights/<id>/state`
+- `GET /tuya/devices`
+
+It cannot rotate tokens, restart the bridge, edit configuration, send
+notifications, or invoke Alexa TTS. Keep it separate from administrator,
+operator, and automation tokens.
+
+From a development Mac, send the latest code to the Pi with a confirmation
+prompt (the Pi's token and other private configuration are preserved):
+
+```bash
+./send_to_raspberry.sh
+```
+
 The bridge runs a REST API server on port `8081` for managing Alexa devices and audio files.
+The installer also enables a small port-80 redirect, so
+`http://raspberrypi.local` opens the UI at `http://raspberrypi.local:8081`.
+Use `raspberrypi.local`, not `raspberry.local`; if mDNS does not resolve, use
+the Pi's LAN IP address. `ERR_CONNECTION_REFUSED` indicates that port 8081 is
+not accepting connections and must be diagnosed with `systemctl`/`journalctl`
+on the Pi before entering a token.
+
+Device edits from the CLI and Flask use the shared rules in
+`device_schema.py`. `milumo validate --skip-echo` checks device types,
+commands, group member kinds, duplicate names, driver fields, and
+`alexa_say` messages. `milumo validate` additionally checks configured Echo
+names against Amazon and can offer corrections. The web UI stores the
+management token in that browser's local storage and sends it as a bearer
+token to protected API routes.
+
+### Tuya device refresh
+
+After pairing a new Tuya device, use **Refresh Tuya Devices** in the web UI or
+call `POST /tuya/refresh` with an operator/admin bearer token. This refreshes
+the Tuya inventory and shows which IDs are already configured in MiLumo. It
+does not automatically create Siri accessories: multi-gang switches require a
+channel mapping, and IR hubs require a remote mapping. Add the named device
+through `POST /alexa-devices` or `PUT /alexa-devices/{name}`, then restart the
+bridge so it appears in Siri.
+
+Before adding a physical device or a mixed Hue/Tuya group, run the read-only
+inventory checker on the Raspberry Pi. It reports Hue bridge discovery
+sources, Hue light IDs, Tuya device IDs, online state, and available switch
+datapoints without changing configuration or toggling anything:
+
+```bash
+uv run --no-sync python scripts/check_device_inventory.py
+uv run --no-sync python scripts/check_device_inventory.py --hue-only --name hugo
+uv run --no-sync python scripts/check_device_inventory.py --tuya-only --name taza
+uv run --no-sync python scripts/check_device_inventory.py --tuya-only --tuya-id DEVICE_ID
+
+### Tuya event stream
+
+Tuya vibration datapoints are short-lived: a sensor can report `vibration` and
+return to `normal` before a five-second poll sees it. MiLumo can consume Tuya
+Device Status Notification through Pulsar instead. Enable the service in the
+Tuya Developer project (Message Service → Message Queue, AES-GCM), add a
+Production Environment messaging rule for `devicePropertyMessage` (IoT Core
+protocol 1000), link the project/device, and set these fields in
+`config/tuya_config.json`:
+
+```json
+{
+  "pulsar_enabled": true,
+  "pulsar_server_url": "pulsar+ssl://mqe.tuyaus.com:7285/",
+  "pulsar_environment": "event"
+}
+```
+
+The existing Tuya `access_id` and `access_secret` are used for Pulsar
+authentication. The subscription name defaults to Tuya's platform subscription
+(`{access_id}-sub`); a `pulsar_subscription` entry is optional and must match a
+subscription created in the console. The consumer acknowledges a message only
+after the matching automation has been processed; the existing poller remains
+available as a fallback. The consumer accepts both the legacy
+`device`/`dp_report` envelope and the IoT Core `devicePropertyMessage`
+(`bizData.properties`) format.
+```
+
+The tunnel configuration must remain path-limited. It should publish only
+Alexa, OAuth, Mercado Libre callbacks if used, and tokenized `/tm/` script
+paths. It must not publish the homepage, `/alexa-devices`, `/hue-lights`,
+`/notify`, `/alexa/say`, diagnostics, uploads, or management-token routes.
 
 ### Device Endpoints
 
 - **`GET /alexa-devices`**: Get a list of all configured Alexa devices.
 - **`POST /alexa-devices`**: Add a new Alexa device.
     - **Body**: JSON object with `name`, `type`, and `commands`.
+    - Invalid schemas return HTTP `422` with a `validation_errors` array.
 - **`PUT /alexa-devices/{name}`**: Update an existing Alexa device.
     - **Body**: JSON object with the fields to update.
+    - Invalid schemas return HTTP `422` with a `validation_errors` array.
 - **`DELETE /alexa-devices/{name}`**: Remove an Alexa device.
 - **`POST /alexa-devices/{name}/command`**: Execute a command for a device.
     - **Body**: `{"command": "on"}` or `{"command": "off"}`.

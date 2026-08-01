@@ -137,9 +137,20 @@ RSYNC_EXCLUDES=(
     "--exclude=node_modules"
     "--exclude=*/node_modules"
     "--exclude=*/node_modules/**"
+    # Keep the Raspberry Pi's existing Alexa TTS npm installation untouched.
+    "--exclude=scripts/alexa-tts"
+    "--exclude=scripts/alexa-tts/**"
     "--exclude=config/devices.json"
     "--exclude=config/hue_bridge.json"
+    "--exclude=config/hue_config.json"
     "--exclude=config/homekit_state.json"
+    "--exclude=config/milumo.env"
+    # Tuya credentials, active sensor IDs, and notification destinations are
+    # private runtime state; configure them on the Pi rather than replacing
+    # them with the developer machine's copies.
+    "--exclude=config/tuya_config.json"
+    "--exclude=config/automations.json"
+    "--exclude=config/notifications.json"
     "--exclude=media/mp3s"
 )
 
@@ -166,8 +177,21 @@ SERVICE_NAME="milumohomekit"
 
 cd "$PROJECT_DIR"
 
+# If a later deployment step fails, restore the service that was stopped by
+# the first deployment phase so a transient network/package error does not
+# leave the Pi offline.
+service_was_stopped=1
+restore_service() {
+    if [ "$service_was_stopped" -eq 1 ]; then
+        print_warning "Deployment failed; restarting the existing service..."
+        sudo systemctl start "$SERVICE_NAME" 2>/dev/null || true
+    fi
+}
+trap restore_service EXIT
+
 print_step "Making scripts executable..."
 chmod +x *.sh
+chmod +x scripts/*.sh 2>/dev/null || true
 print_success "Scripts made executable"
 
 print_step "Installing/updating dependencies..."
@@ -177,9 +201,22 @@ if [ ! -f "$HOME/.local/bin/uv" ]; then
     export PATH="$HOME/.local/bin:$PATH"
 fi
 
-# Update/install dependencies
-"$HOME/.local/bin/uv" sync
-print_success "Dependencies updated"
+# Update/install dependencies. PyPI can be intermittently unreachable on a
+# Raspberry Pi; give uv a longer request window and retry before failing.
+if timeout 90s env UV_HTTP_TIMEOUT=120 UV_HTTP_RETRIES=5 "$HOME/.local/bin/uv" sync; then
+    print_success "Dependencies updated"
+else
+    print_warning "Dependency sync did not finish within 90 seconds; continuing with the existing environment"
+fi
+
+# Add the public Mercado Libre callback setting without replacing any private
+# credentials already stored on the Pi.
+ENV_FILE="$PROJECT_DIR/config/milumo.env"
+if [ -f "$ENV_FILE" ] && ! grep -q '^MILUMO_MERCADOLIBRE_REDIRECT_URI=' "$ENV_FILE"; then
+    printf '\nMILUMO_MERCADOLIBRE_REDIRECT_URI=https://alexaapi.gic.mx/mercadolibre/callback\n' >> "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
+    print_success "Mercado Libre callback URI added to config/milumo.env"
+fi
 
 print_step "Ensuring system packages for audio/conversion are installed..."
 sudo apt update -y
@@ -190,6 +227,10 @@ print_success "System audio/conversion packages ensured"
 print_step "Creating/updating systemd service..."
 SERVICE_FILE="/etc/systemd/system/$SERVICE_NAME.service"
 
+# Keep Node.js (Alexa TTS) and uv on PATH. systemd's default PATH is minimal
+# and does not include ~/.local/bin, which is where the Pi user installs them.
+# Use numeric UID for XDG/Pulse paths (Environment=%U expands unreliably here).
+SERVICE_UID="$(id -u)"
 sudo tee "$SERVICE_FILE" > /dev/null << EOF
 [Unit]
 Description=MiLumoHomeKit Bridge (Hue + Alexa)
@@ -200,10 +241,14 @@ Type=simple
 User=${USER}
 WorkingDirectory=$PROJECT_DIR
 EnvironmentFile=-$PROJECT_DIR/config/milumo.env
-ExecStart=$HOME/.local/bin/uv run main.py --api-port 8081
+Environment=PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=UV_LINK_MODE=copy
+Environment=XDG_RUNTIME_DIR=/run/user/${SERVICE_UID}
+Environment=PULSE_RUNTIME_PATH=/run/user/${SERVICE_UID}/pulse
+Environment=PIPEWIRE_RUNTIME_DIR=/run/user/${SERVICE_UID}
+ExecStart=$HOME/.local/bin/uv run --no-sync main.py --api-port 8081
 Restart=always
 RestartSec=10
-Environment=UV_LINK_MODE=copy
 
 [Install]
 WantedBy=multi-user.target
@@ -216,6 +261,8 @@ print_success "Systemd service created/updated"
 print_step "Starting service..."
 sudo systemctl start "$SERVICE_NAME"
 sleep 5
+service_was_stopped=0
+trap - EXIT
 
 if sudo systemctl is-active --quiet "$SERVICE_NAME"; then
     print_success "Service started successfully!"

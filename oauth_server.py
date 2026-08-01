@@ -16,12 +16,16 @@ import json
 import logging
 import os
 import secrets
+import tempfile
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple, TypeVar
 from urllib.parse import urlparse
 from urllib.parse import urlencode
+
+T = TypeVar("T")
 
 from flask import Request, Response, redirect, render_template_string, request, session
 from werkzeug.security import check_password_hash
@@ -182,13 +186,42 @@ class OAuthConfig:
 
 
 class OAuthStorage:
-    """File-backed token storage so account linking survives process restarts."""
+    """File-backed token storage so account linking survives process restarts.
+
+    Concurrent Alexa ReportState storms previously raced on a shared
+    ``oauth_tokens.tmp`` path: one thread renamed the temp file away while
+    another still held it, raising FileNotFoundError and returning HTTP 500
+    (Alexa then says the device must be "connected" first).  Saves now use a
+    unique temp name + process-wide lock, and validators only rewrite the file
+    when purge actually removed entries.
+    """
 
     def __init__(self, path: Path):
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
 
     def load(self) -> Dict[str, Any]:
+        with self._lock:
+            return self._load_unlocked()
+
+    def save(self, data: Dict[str, Any]) -> None:
+        with self._lock:
+            self._save_unlocked(data)
+
+    def mutate(self, mutator: Callable[[Dict[str, Any]], Tuple[bool, T]]) -> T:
+        """Load, mutate, and optionally save under one lock.
+
+        ``mutator(data)`` returns ``(should_save, result)``.
+        """
+        with self._lock:
+            data = self._load_unlocked()
+            should_save, result = mutator(data)
+            if should_save:
+                self._save_unlocked(data)
+            return result
+
+    def _load_unlocked(self) -> Dict[str, Any]:
         if not self.path.is_file():
             return {"auth_codes": {}, "access_tokens": {}, "refresh_tokens": {}}
         with self.path.open("r", encoding="utf-8") as handle:
@@ -197,12 +230,26 @@ class OAuthStorage:
             data.setdefault(key, {})
         return data
 
-    def save(self, data: Dict[str, Any]) -> None:
-        temp = self.path.with_suffix(".tmp")
-        with temp.open("w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2, ensure_ascii=False)
-            handle.write("\n")
-        temp.replace(self.path)
+    def _save_unlocked(self, data: Dict[str, Any]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(
+            prefix=f".{self.path.name}.",
+            suffix=".tmp",
+            dir=str(self.path.parent),
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, indent=2, ensure_ascii=False)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_name, self.path)
+        except Exception:
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
+            raise
 
 
 class OAuthServer:
@@ -330,14 +377,19 @@ class OAuthServer:
             return True
         if not token:
             return False
-        data = self.storage.load()
-        self._purge_expired(data)
-        token_data = data["access_tokens"].get(token)
-        if not token_data:
-            self.storage.save(data)
-            return False
-        self.storage.save(data)
-        return token_data.get("username") == self.config.username
+
+        def _check(data: Dict[str, Any]) -> Tuple[bool, bool]:
+            # Only rewrite the token file when purge actually removed entries.
+            # Valid tokens used to force a save on every ReportState, racing
+            # concurrent writes and crashing the directive handler with 500.
+            purged = self._purge_expired(data)
+            token_data = data["access_tokens"].get(token)
+            if not token_data:
+                return purged > 0, False
+            valid = token_data.get("username") == self.config.username
+            return purged > 0, valid
+
+        return self.storage.mutate(_check)
 
     def _exchange_authorization_code(self, form: Dict[str, str]) -> Tuple[Dict[str, Any], int]:
         code = (form.get("code") or "").strip()
@@ -476,8 +528,10 @@ class OAuthServer:
         computed = base64.urlsafe_b64encode(digest).decode("utf-8").rstrip("=")
         return secrets.compare_digest(computed, expected_challenge)
 
-    def _purge_expired(self, data: Dict[str, Any], now: Optional[datetime] = None) -> None:
+    def _purge_expired(self, data: Dict[str, Any], now: Optional[datetime] = None) -> int:
+        """Remove expired tokens. Returns how many entries were deleted."""
         current = now or utc_now()
+        removed = 0
         for bucket_name in ("auth_codes", "access_tokens", "refresh_tokens"):
             bucket = data.get(bucket_name, {})
             expired_keys = []
@@ -487,6 +541,8 @@ class OAuthServer:
                     expired_keys.append(key)
             for key in expired_keys:
                 bucket.pop(key, None)
+                removed += 1
+        return removed
 
     def _oauth_error(self, error: str, description: str) -> Dict[str, str]:
         return {

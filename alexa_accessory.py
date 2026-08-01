@@ -12,6 +12,7 @@ from pyhap.characteristic import CharacteristicError
 
 if TYPE_CHECKING:
     from alexa_device_manager import AlexaDeviceManager, AlexaDevice
+    from tuya_client import TuyaClient
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,16 @@ class AlexaAccessoryBase(Accessory):
         """
         try:
             logger.info(f"HomeKit: Validating commands for device '{self.alexa_device.name}'")
+
+            # Groups intentionally have no direct commands. Their on/off
+            # requests are delegated to the device manager, which cascades
+            # the command to each configured member.
+            if self.alexa_device.is_group():
+                logger.info(
+                    f"HomeKit: Device '{self.alexa_device.name}' is a group; "
+                    "member commands will be validated when executed"
+                )
+                return
             
             # Check for required commands (on/off for most device types)
             required_commands = ['on', 'off']
@@ -54,6 +65,12 @@ class AlexaAccessoryBase(Accessory):
             invalid_commands = []
             
             for command in required_commands:
+                if self.alexa_device.tuya_device_id:
+                    logger.info(
+                        f"  Command '{command}': provided by Tuya device "
+                        f"'{self.alexa_device.tuya_device_id}'"
+                    )
+                    continue
                 if not self.alexa_device.has_command(command):
                     missing_commands.append(command)
                 else:
@@ -62,9 +79,9 @@ class AlexaAccessoryBase(Accessory):
                     if isinstance(cmd_value, str):
                         # MP3 command - validate file will be accessible
                         logger.info(f"  Command '{command}': MP3 file '{cmd_value}'")
-                    elif isinstance(cmd_value, dict) and cmd_value.get('type') == 'url':
+                    elif isinstance(cmd_value, dict) and cmd_value.get('type') in {'url', 'vlc', 'shutdown_scheduler'}:
                         # URL command - validate structure
-                        url = cmd_value.get('url')
+                        url = cmd_value.get('url') or cmd_value.get('default_url')
                         if url and isinstance(url, str):
                             logger.info(f"  Command '{command}': URL '{url}'")
                         else:
@@ -93,29 +110,90 @@ class AlexaAccessoryBase(Accessory):
     
     def _execute_alexa_command(self, command: str) -> bool:
         """
-        Execute an Alexa voice command.
-        
-        Args:
-            command: Command to execute ('on', 'off', etc.)
-            
-        Returns:
-            True if command was executed successfully, False otherwise
+        Execute a command for this device.
+        Uses Tuya API directly if a tuya_device_id is configured,
+        otherwise falls back to the Alexa audio/trigger path.
         """
         try:
+            device = self.alexa_device
+            tuya = self.device_manager.tuya_client
+
+            # IR hubs use Tuya's v2.0 infrared API, not a switch datapoint.
+            if tuya and device.tuya_ir_remote_id and device.tuya_ir_category_id is not None:
+                key = device.tuya_ir_key_on if command == "on" else device.tuya_ir_key_off
+                key_id = device.tuya_ir_key_id_on if command == "on" else device.tuya_ir_key_id_off
+                if key is None and key_id is None:
+                    logger.error(f"No Tuya IR key configured for '{device.name}'/{command}")
+                    return False
+                if device.tuya_ir_raw:
+                    success = tuya.send_ir_raw_command(
+                        device.tuya_device_id or "",
+                        device.tuya_ir_remote_id,
+                        device.tuya_ir_category_id,
+                        key=str(key) if key is not None else None,
+                        key_id=key_id,
+                    )
+                else:
+                    success = tuya.send_ir_standard_command(
+                        device.tuya_device_id or "",
+                        device.tuya_ir_remote_id,
+                        device.tuya_ir_category_id,
+                        str(key),
+                    )
+                if success:
+                    self.current_state = command == "on"
+                return success
+
+            # Direct Tuya API path
+            if tuya and device.tuya_device_id:
+                is_on = command == "on"
+                logger.info(
+                    f"HomeKit: sending '{command}' to Tuya device "
+                    f"'{device.tuya_device_id}' ({device.tuya_switch_code})"
+                )
+                success = tuya.set_device_state(
+                    device.tuya_device_id, is_on, device.tuya_switch_code
+                )
+                if success:
+                    self.current_state = is_on
+                return success
+
+            # Legacy Alexa audio/trigger path
             success = self.device_manager.execute_alexa_command(
-                self.alexa_device.name, command
+                device.name, command
             )
-            
+
             if success:
-                logger.info(f"HomeKit setting '{self.alexa_device.name}' to '{command}'")
+                logger.info(f"HomeKit setting '{device.name}' to '{command}'")
             else:
-                logger.error(f"Failed to execute command '{command}' for '{self.alexa_device.name}'")
-            
+                logger.error(f"Failed to execute command '{command}' for '{device.name}'")
+
             return success
-            
+
         except Exception as e:
-            logger.error(f"Error executing Alexa command '{command}': {e}")
+            logger.error(f"Error executing command '{command}': {e}")
             return False
+
+    def _supports_command(self, command: str) -> bool:
+        """Return whether HomeKit may forward a command to the manager."""
+        return bool(
+            self.alexa_device.has_command(command)
+            or self.alexa_device.tuya_device_id
+            or self.alexa_device.is_group()
+        )
+
+    def _get_current_state(self) -> bool:
+        """Read Tuya state when available, otherwise use the local cache."""
+        device = self.alexa_device
+        tuya = self.device_manager.tuya_client
+        if tuya and device.tuya_device_id and not device.tuya_ir_remote_id:
+            try:
+                state = tuya.get_device_state(device.tuya_device_id, device.tuya_switch_code)
+                if state is not None:
+                    self.current_state = state
+            except Exception as exc:
+                logger.warning("Unable to read Tuya state for '%s': %s", device.name, exc)
+        return self.current_state
     
     def stop(self):
         """Stop the accessory and cleanup."""
@@ -167,7 +245,7 @@ class AlexaLightbulb(AlexaAccessoryBase):
             command = 'on' if value else 'off'
             
             # Check if the device supports this command
-            if not self.alexa_device.has_command(command):
+            if not self._supports_command(command):
                 logger.error(f"Device '{self.alexa_device.name}' does not support command '{command}'")
                 raise CharacteristicError(f"Command '{command}' not supported")
             
@@ -195,7 +273,8 @@ class AlexaLightbulb(AlexaAccessoryBase):
         """
         # Return the locally tracked state
         # Note: We don't poll Alexa for actual state as requested in requirements
-        return self.current_state
+        actual_state = self.device_manager.get_device_state(self.alexa_device.name)
+        return self._get_current_state() if actual_state is None else actual_state
 
 class AlexaSwitch(AlexaAccessoryBase):
     """HomeKit Switch accessory for Alexa-controlled devices."""
@@ -242,7 +321,7 @@ class AlexaSwitch(AlexaAccessoryBase):
             command = 'on' if value else 'off'
             
             # Check if the device supports this command
-            if not self.alexa_device.has_command(command):
+            if not self._supports_command(command):
                 logger.error(f"Device '{self.alexa_device.name}' does not support command '{command}'")
                 raise CharacteristicError(f"Command '{command}' not supported")
             
@@ -270,7 +349,7 @@ class AlexaSwitch(AlexaAccessoryBase):
         """
         # Return the locally tracked state
         # Note: We don't poll Alexa for actual state as requested in requirements
-        return self.current_state
+        return self._get_current_state()
 
 class AlexaTelevision(AlexaAccessoryBase):
     """HomeKit Television accessory for Alexa-controlled TVs."""
@@ -323,7 +402,7 @@ class AlexaTelevision(AlexaAccessoryBase):
             command = 'on' if is_active else 'off'
             
             # Check if the device supports this command
-            if not self.alexa_device.has_command(command):
+            if not self._supports_command(command):
                 logger.error(f"Device '{self.alexa_device.name}' does not support command '{command}'")
                 raise CharacteristicError(f"Command '{command}' not supported")
             
@@ -351,7 +430,7 @@ class AlexaTelevision(AlexaAccessoryBase):
         """
         # Return the locally tracked state
         # Note: We don't poll Alexa for actual state as requested in requirements
-        return 1 if self.current_state else 0
+        return 1 if self._get_current_state() else 0
 
 def create_alexa_accessory(driver, alexa_device: 'AlexaDevice', 
                           device_manager: 'AlexaDeviceManager', 

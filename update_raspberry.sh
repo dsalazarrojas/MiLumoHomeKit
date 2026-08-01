@@ -56,15 +56,26 @@ print_warning "Make sure to set RASPBERRY_USER, RASPBERRY_HOST, and RASPBERRY_PA
 # Create list of files to update (Python and shell files only)
 FILES_TO_UPDATE=(
     "main.py"
-    "alexa_accessory.py" 
+    "alexa_smarthome.py"
+    "alexa_event_gateway.py"
+    "alexa_accessory.py"
     "alexa_device_manager.py"
+    "alexa_tts_manager.py"
+    "notification_manager.py"
     "config_manager.py"
     "combined_bridge.py"
     "hue_client.py"
     "hue_light_accessory.py"
     "hue_bridge_accessory.py"
     "mp3_player.py"
+    "device_drivers.py"
+    "oauth_server.py"
     "rest_api_server.py"
+    "audit_log.py"
+    "tuya_client.py"
+    "tuya_event_monitor.py"
+    "tuya_pulsar.py"
+    "pyproject.toml"
     "audioConf.sh"
     "audioConf_improved.sh"
     "audioTest.sh"
@@ -76,6 +87,8 @@ FILES_TO_UPDATE=(
     "test_rest_api.py"
     "test_url_commands.py"
     "update_raspberry.sh"
+    "create_token.sh"
+    "send_to_raspberry.sh"
 )
 
 # Verify local files exist
@@ -187,6 +200,21 @@ chmod_cmd+="chmod +x *.sh 2>/dev/null || true && "
 chmod_cmd+="echo 'Permissions updated'"
 
 sshpass -p "$RASPBERRY_PASSWORD" ssh "$RASPBERRY_USER@$RASPBERRY_HOST" "$chmod_cmd"
+
+# Optional: sync Tampermonkey userscripts to Pi (same tunnel, /tm/<token>/ routes)
+if [[ -x "./sync_userscripts_to_pi.sh" ]]; then
+    echo
+    read -p "Also sync Tampermonkey userscripts to the Pi? (y/N): " -n 1 -r
+    echo
+    if [[ $REPLY =~ ^[Yy]$ ]]; then
+        print_status "Syncing userscripts..."
+        if ./sync_userscripts_to_pi.sh; then
+            print_success "Userscripts synced"
+        else
+            print_warning "Userscript sync failed (API code was still updated)"
+        fi
+    fi
+fi
 
 # Display update summary
 echo

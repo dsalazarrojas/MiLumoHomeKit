@@ -5,14 +5,24 @@ Provides HTTP endpoints for managing Alexa devices and MP3 files.
 
 import logging
 import os
+import hmac
 import threading
 import json
 import subprocess
 import shutil
+import secrets
+import tempfile
+import requests
 from typing import Optional, Dict, Any, TYPE_CHECKING
 from pathlib import Path
+from audit_log import AuditLog
+from device_schema import validate_devices_config
 
-from flask import Flask, request, jsonify, send_file, redirect
+from flask import Flask, request, jsonify, send_file, redirect, Response
+import re
+import io
+import zipfile
+from urllib.parse import urljoin, urlparse
 from werkzeug.utils import secure_filename
 from werkzeug.exceptions import BadRequest, NotFound, InternalServerError
 
@@ -43,8 +53,25 @@ except ImportError:  # pragma: no cover - Hue optional at import time
     class HueAPIError(HueClientError):
         """Fallback Hue API error when hue_client is unavailable."""
 
+try:
+    from notification_manager import NotificationManager
+except ImportError:  # pragma: no cover
+    NotificationManager = None  # type: ignore
+
+try:
+    from alexa_tts_manager import AlexaTTSManager
+except ImportError:  # pragma: no cover
+    AlexaTTSManager = None  # type: ignore
+
+try:
+    from connection_health import ConnectionHealthService, build_connection_snapshot
+except ImportError:  # pragma: no cover
+    ConnectionHealthService = None  # type: ignore
+    build_connection_snapshot = None  # type: ignore
+
 if TYPE_CHECKING:  # pragma: no cover - for type checkers only
     from alexa_device_manager import AlexaDeviceManager
+    from tuya_client import TuyaClient
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +86,11 @@ class RestAPIServer:
         host: str = '127.0.0.1',
         service_name: Optional[str] = None,
         restart_timeout: int = 30,
-        use_sudo_for_restart: bool = True
+        use_sudo_for_restart: bool = True,
+        notification_manager: Optional['NotificationManager'] = None,
+        alexa_tts_manager: Optional['AlexaTTSManager'] = None,
+        tuya_client: Optional['TuyaClient'] = None,
+        audit_log: Optional[AuditLog] = None,
     ):
         """
         Initialize the REST API server.
@@ -72,13 +103,53 @@ class RestAPIServer:
             service_name: Optional systemd service name to manage (defaults to milumohomekit)
             restart_timeout: Seconds to wait for restart command
             use_sudo_for_restart: Whether to prefix restart command with sudo
+            notification_manager: NotificationManager instance (ntfy push notifications)
+            alexa_tts_manager: AlexaTTSManager instance (Alexa TTS announcements)
         """
         self.alexa_device_manager = alexa_device_manager
         self.hue_client = hue_client
+        self.notification_manager = notification_manager
+        self.alexa_tts_manager = alexa_tts_manager
+        self.tuya_client = tuya_client
         self.hue_lock = threading.Lock()
         self.port = port
         self.host = host
+        # Optional bridge back-reference for reconnect / health status
+        self.bridge_ref = None
+        self.connection_health = None
+        self._tts_auth_lock = threading.Lock()
+        self._tts_auth_job: Dict[str, Any] = {
+            "state": "idle",
+            "proxy_url": None,
+            "proxy_ip": None,
+            "proxy_port": 3001,
+            "started_at": None,
+            "finished_at": None,
+            "success": None,
+            "error": None,
+            "result": None,
+        }
         self.app = Flask(__name__)
+        # Management routes are protected whenever this token is set.  Alexa
+        # directives and OAuth must remain reachable by the Alexa service.
+        # ``MILUMO_MANAGEMENT_TOKEN`` remains a backwards-compatible alias for
+        # the full administrator token.
+        self.admin_token = (
+            os.environ.get('MILUMO_ADMIN_TOKEN', '').strip()
+            or os.environ.get('MILUMO_MANAGEMENT_TOKEN', '').strip()
+        )
+        self.management_token = self.admin_token
+        self.operator_token = os.environ.get('MILUMO_OPERATOR_TOKEN', '').strip()
+        self.automation_token = os.environ.get('MILUMO_AUTOMATION_TOKEN', '').strip()
+        # A dedicated voice token is narrower than an operator token: it may
+        # read device state and execute device/Hue control commands, but it
+        # cannot administer the bridge or call unrelated management routes.
+        self.voice_token = os.environ.get('MILUMO_VOICE_TOKEN', '').strip()
+        self.operator_permissions = {
+            item.strip().lower()
+            for item in os.environ.get('MILUMO_OPERATOR_PERMISSIONS', 'read,control').split(',')
+            if item.strip()
+        }
         self.server_thread = None
         self.running = False
         self.use_sudo_for_restart = use_sudo_for_restart
@@ -87,6 +158,13 @@ class RestAPIServer:
         self.service_unit_name = self._normalize_service_name(self.service_name)
         self.systemctl_available = shutil.which('systemctl') is not None
         self.project_root = Path(__file__).resolve().parent
+        self.tm_scripts_token = os.environ.get('TM_SCRIPTS_TOKEN', '').strip()
+        tm_dir = os.environ.get('TM_SCRIPTS_DIR', '').strip()
+        self.tm_scripts_dir = Path(tm_dir).expanduser() if tm_dir else (self.project_root / 'userscripts')
+        # Public origin used to rewrite @downloadURL/@updateURL (no trailing slash).
+        # Example: https://alexaapi.gic.mx
+        self.tm_public_base_url = os.environ.get('TM_PUBLIC_BASE_URL', '').strip().rstrip('/')
+        self.audit_log = audit_log or AuditLog(self.project_root / 'config')
         self.frontend_dir = self._resolve_frontend_dir()
         self.oauth_server = OAuthServer.from_environment(self.project_root / 'config') if OAuthServer is not None else None
         self.alexa_event_gateway = AlexaEventGatewayClient(self.project_root / 'config') if AlexaEventGatewayClient is not None else None
@@ -97,6 +175,7 @@ class RestAPIServer:
                 alexa_device_provider=self.alexa_device_manager.get_devices if self.alexa_device_manager else None,
                 event_gateway_client=self.alexa_event_gateway,
                 oauth_server=self.oauth_server,
+                discovery_status_path=self.project_root / 'config' / 'alexa_discovery_status.json',
             )
             if AlexaSmartHomeBridge is not None
             else None
@@ -116,22 +195,388 @@ class RestAPIServer:
         # Setup routes
         self._setup_routes()
         self._setup_additional_routes()
+        self._setup_management_auth()
 
         if self.alexa_device_manager and self.hue_client:
-            try:
-                self.alexa_device_manager.register_group_member_handler('hue', self._execute_hue_group_member)
-            except Exception as exc:
-                logger.error(f"Failed to register Hue group handler: {exc}")
+            self._register_hue_group_handler()
         if self.alexa_device_manager and self.alexa_smarthome_bridge:
             try:
                 self.alexa_device_manager.register_trigger_command_handler(self._execute_alexa_trigger_command)
             except Exception as exc:
                 logger.error(f"Failed to register Alexa trigger command handler: {exc}")
+
+        if self.alexa_device_manager and self.alexa_tts_manager:
+            try:
+                self.alexa_device_manager.register_say_command_handler(self._execute_alexa_say_command)
+            except Exception as exc:
+                logger.error(f"Failed to register Alexa say command handler: {exc}")
         
         logger.info(f"REST API server initialized on {host}:{port}")
+        if self.tm_scripts_token:
+            logger.info(
+                "Tampermonkey userscripts enabled: dir=%s public_base=%s",
+                self.tm_scripts_dir,
+                self.tm_public_base_url or "(request host)",
+            )
+        else:
+            logger.info("Tampermonkey userscripts disabled (TM_SCRIPTS_TOKEN not set)")
+
+
+    # ------------------------------------------------------------------
+    # Tampermonkey userscript publishing (discrete path on existing API)
+    # ------------------------------------------------------------------
+
+    def _tm_token_ok(self, token: str) -> bool:
+        """Constant-time check of the path token against TM_SCRIPTS_TOKEN."""
+        expected = self.tm_scripts_token
+        if not expected or not token:
+            return False
+        return hmac.compare_digest(token, expected)
+
+    def _tm_public_origin(self) -> str:
+        """Origin used in rewritten @downloadURL/@updateURL headers."""
+        if self.tm_public_base_url:
+            return self.tm_public_base_url
+        # Fallback for local/dev: scheme + host from the current request.
+        return request.host_url.rstrip('/')
+
+    @staticmethod
+    def _guess_lan_ipv4() -> Optional[str]:
+        """Best-effort Pi LAN address for browser-reachable proxy URLs."""
+        import socket
+
+        # Prefer a UDP connect trick — no packets need to be delivered.
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.connect(('8.8.8.8', 80))
+                ip = sock.getsockname()[0]
+                if ip and not ip.startswith('127.'):
+                    return ip
+            finally:
+                sock.close()
+        except Exception:
+            pass
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                ip = info[4][0]
+                if ip and not ip.startswith('127.'):
+                    return ip
+        except Exception:
+            pass
+        return None
+
+    def _resolve_tts_proxy_ip(self, requested: Optional[str] = None) -> str:
+        """Pick a host phones/laptops can open for the Amazon login proxy.
+
+        ``raspberrypi.local`` often fails on iOS/macOS (mDNS flaky). Prefer a
+        real LAN IPv4 such as 192.168.x.x.
+        """
+        candidate = (requested or '').strip()
+        lan = self._guess_lan_ipv4()
+
+        def _is_usable_ip(value: str) -> bool:
+            if not value or value in {'localhost', '127.0.0.1', '::1'}:
+                return False
+            if value.endswith('.local'):
+                return False
+            # crude IPv4 check
+            parts = value.split('.')
+            if len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+                return not value.startswith('127.')
+            return False
+
+        if _is_usable_ip(candidate):
+            return candidate
+        if lan:
+            return lan
+        # Last resort: request host if it is an IP; else localhost (Pi-only)
+        host = ''
+        try:
+            host = (request.host or '').split(':')[0]
+        except Exception:
+            host = ''
+        if _is_usable_ip(host):
+            return host
+        return candidate or lan or '127.0.0.1'
+
+    def _tm_script_public_url(self, token: str, filename: str) -> str:
+        return f"{self._tm_public_origin()}/tm/{token}/scripts/{filename}"
+
+    def _tm_safe_script_path(self, filename: str) -> Optional[Path]:
+        """Resolve a userscript path; reject traversal and non-.user.js names."""
+        if not filename or '/' in filename or '\\' in filename or filename in {'.', '..'}:
+            return None
+        if not filename.endswith('.user.js'):
+            return None
+        # Only allow simple characters (matches our slugified filenames).
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]*\.user\.js', filename):
+            return None
+        base = self.tm_scripts_dir.resolve()
+        path = (base / filename).resolve()
+        try:
+            path.relative_to(base)
+        except ValueError:
+            return None
+        return path
+
+    def _tm_list_scripts(self):
+        """Return sorted list of .user.js basenames in the userscripts directory."""
+        if not self.tm_scripts_dir.is_dir():
+            return []
+        return sorted(
+            p.name for p in self.tm_scripts_dir.iterdir()
+            if p.is_file() and p.name.endswith('.user.js')
+        )
+
+    @staticmethod
+    def _tm_rewrite_userscript_headers(content: str, public_url: str) -> str:
+        """Ensure @downloadURL / @updateURL point at the Pi-published URL."""
+        match = re.search(
+            r'(//\s*==UserScript==)(.*?)(//\s*==/UserScript==)',
+            content,
+            re.S,
+        )
+        if not match:
+            return content
+
+        start, body, end = match.group(1), match.group(2), match.group(3)
+        kept = []
+        for line in body.splitlines(keepends=True):
+            if re.match(r'//\s*@(downloadURL|updateURL)\b', line.strip()):
+                continue
+            kept.append(line)
+        if kept and not kept[-1].endswith('\n'):
+            kept[-1] += '\n'
+        kept.append(f'// @downloadURL  {public_url}\n')
+        kept.append(f'// @updateURL    {public_url}\n')
+        new_header = start + ''.join(kept) + end
+        return content[:match.start()] + new_header + content[match.end():]
+
+    def _tm_read_rewritten_script(self, token, filename):
+        # type: (str, str) -> tuple
+        """Return (content, error). content is rewritten userscript source."""
+        path = self._tm_safe_script_path(filename)
+        if path is None:
+            return None, 'Invalid script name'
+        if not path.is_file():
+            return None, f"Script '{filename}' not found"
+        try:
+            raw = path.read_text(encoding='utf-8', errors='replace')
+        except OSError as exc:
+            logger.error("Failed reading userscript %s: %s", path, exc)
+            return None, 'Failed to read script'
+        public_url = self._tm_script_public_url(token, filename)
+        return self._tm_rewrite_userscript_headers(raw, public_url), None
+
+    def _tm_build_import_zip(self, token: str) -> bytes:
+        """Build a Tampermonkey-importable zip of all scripts with rewritten URLs."""
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            for name in self._tm_list_scripts():
+                content, err = self._tm_read_rewritten_script(token, name)
+                if err or content is None:
+                    logger.warning("Skipping %s in export zip: %s", name, err)
+                    continue
+                zf.writestr(name, content)
+        return buf.getvalue()
+
+
+    def _setup_management_auth(self) -> None:
+        public_exact = {'/', '/health', '/alexa', '/alexa/smarthome', '/alexa/smarthome/health'}
+        public_prefixes = ('/oauth/', '/mercadolibre/', '/tm/', '/downloads/')
+
+        def required_permission() -> str:
+            path = request.path
+            method = request.method.upper()
+            if path.startswith('/alexa-devices'):
+                control_suffixes = ('/command', '/channel', '/toggle')
+                return 'control' if method == 'POST' and path.endswith(control_suffixes) else ('read' if method == 'GET' else 'admin')
+            if path.startswith('/hue-lights'):
+                return 'control' if method == 'POST' and path.endswith('/state') else ('read' if method == 'GET' else 'admin')
+            if path == '/tuya/devices':
+                return 'read'
+            if path == '/tuya/refresh' and method == 'POST':
+                return 'control'
+            if path == '/automations':
+                return 'read' if method == 'GET' else 'admin'
+            if path in {
+                '/status',
+                '/diagnostics',
+                '/connections',
+                '/management/access',
+                '/alexa/say/status',
+                '/alexa/say/devices',
+                '/alexa/say/auth/status',
+                '/notify/history',
+            }:
+                return 'read'
+            if path == '/alexa/say' and method == 'POST':
+                return 'control'
+            if path == '/notify' and method == 'POST':
+                return 'control'
+            if path == '/notify/history' and method == 'GET':
+                return 'read'
+            if path == '/alexa/say/auth' and method == 'POST':
+                return 'admin'
+            if path == '/connections/check' and method == 'POST':
+                return 'admin'
+            if path in {'/mp3-files', '/upload-mp3'} or path.startswith('/mp3-files/'):
+                return 'read' if method == 'GET' else 'admin'
+            return 'admin'
+
+        @self.app.before_request
+        def require_management_token():
+            if request.path in public_exact or request.path.startswith(public_prefixes):
+                return None
+            if not self.admin_token and not self.operator_token and not self.automation_token and not self.voice_token:
+                # Loopback-only deployments are safe by default. Refuse an
+                # unauthenticated management service on a network interface.
+                if self.host not in {'127.0.0.1', '::1', 'localhost'}:
+                    return jsonify({'success': False, 'error': 'MILUMO_MANAGEMENT_TOKEN is required for network management access'}), 503
+                return None
+            provided = request.headers.get('Authorization', '').removeprefix('Bearer ').strip()
+            role = None
+            if self.admin_token and hmac.compare_digest(provided, self.admin_token):
+                role = 'admin'
+            elif self.operator_token and hmac.compare_digest(provided, self.operator_token):
+                role = 'operator'
+            elif self.automation_token and hmac.compare_digest(provided, self.automation_token):
+                role = 'automation'
+            elif self.voice_token and hmac.compare_digest(provided, self.voice_token):
+                role = 'voice'
+            if role is None:
+                return jsonify({'success': False, 'error': 'Management authentication required'}), 401
+            permission = required_permission()
+            if role == 'operator' and permission not in self.operator_permissions:
+                return jsonify({'success': False, 'error': 'This operation requires administrator permission'}), 403
+            if role == 'automation' and not (
+                (request.path == '/notify' and request.method == 'POST')
+                or (request.path == '/alexa/say' and request.method == 'POST')
+            ):
+                return jsonify({'success': False, 'error': 'Automation token is limited to notifications and Alexa TTS'}), 403
+            if role == 'voice':
+                voice_read = {
+                    '/status',
+                    '/alexa-devices',
+                    '/hue-lights',
+                    '/tuya/devices',
+                    '/management/access',
+                }
+                voice_control = (
+                    (
+                        request.path.startswith('/alexa-devices/')
+                        and request.path.endswith(('/command', '/channel', '/toggle'))
+                        and request.method == 'POST'
+                    )
+                    or (
+                        request.path.startswith('/hue-lights/')
+                        and request.path.endswith('/state')
+                        and request.method == 'POST'
+                    )
+                )
+                voice_state_read = (
+                    request.path.startswith('/alexa-devices/')
+                    and request.path.endswith('/state')
+                    and request.method == 'GET'
+                )
+                if request.path not in voice_read and not voice_control and not voice_state_read:
+                    return jsonify({'success': False, 'error': 'Voice token is limited to device reads and control'}), 403
+            request.milumo_role = role
+            return None
     
     def _setup_routes(self):
         """Setup all API routes."""
+
+        @self.app.route('/management/access', methods=['GET'])
+        def management_access():
+            """Describe the authenticated role without exposing any token."""
+            return jsonify({
+                'success': True,
+                'role': getattr(request, 'milumo_role', 'local'),
+                'operator_permissions': sorted(self.operator_permissions),
+            })
+
+        @self.app.route('/management/tokens/operator', methods=['POST'])
+        def rotate_operator_token():
+            """Generate an operator token; administrator authentication is required."""
+            role = getattr(request, 'milumo_role', 'local')
+            if self.admin_token and role != 'admin':
+                return jsonify({'success': False, 'error': 'Administrator token required'}), 403
+            token = secrets.token_urlsafe(32)
+            self.operator_token = token
+            env_path = self.project_root / 'config' / 'milumo.env'
+            lines = env_path.read_text(encoding='utf-8').splitlines() if env_path.exists() else []
+            kept = [line for line in lines if not line.startswith('MILUMO_OPERATOR_TOKEN=')]
+            kept.append(f'MILUMO_OPERATOR_TOKEN={token}')
+            env_path.parent.mkdir(parents=True, exist_ok=True)
+            temp_path = env_path.with_suffix('.env.tmp')
+            temp_path.write_text('\n'.join(kept) + '\n', encoding='utf-8')
+            os.chmod(temp_path, 0o600)
+            os.replace(temp_path, env_path)
+            return jsonify({
+                'success': True,
+                'role': 'operator',
+                'token': token,
+                'message': 'Save this token now. It will not be shown again by the server.',
+            })
+
+        @self.app.route('/management/tokens/automation', methods=['POST'])
+        def rotate_automation_token():
+            """Generate a token limited to event notifications and Alexa TTS."""
+            if getattr(request, 'milumo_role', 'local') != 'admin':
+                return jsonify({'success': False, 'error': 'Administrator token required'}), 403
+            token = secrets.token_urlsafe(32)
+            self.automation_token = token
+            env_path = self.project_root / 'config' / 'milumo.env'
+            lines = env_path.read_text(encoding='utf-8').splitlines() if env_path.exists() else []
+            kept = [line for line in lines if not line.startswith('MILUMO_AUTOMATION_TOKEN=')]
+            kept.append(f'MILUMO_AUTOMATION_TOKEN={token}')
+            env_path.parent.mkdir(parents=True, exist_ok=True)
+            temp_path = env_path.with_suffix('.env.tmp')
+            temp_path.write_text('\n'.join(kept) + '\n', encoding='utf-8')
+            os.chmod(temp_path, 0o600)
+            os.replace(temp_path, env_path)
+            return jsonify({
+                'success': True,
+                'role': 'automation',
+                'token': token,
+                'scope': ['/notify', '/alexa/say'],
+                'message': 'Save this token now. It will not be shown again by the server.',
+            })
+
+        @self.app.route('/management/operator-permissions', methods=['PUT'])
+        def update_operator_permissions():
+            """Set the operator role permissions; administrator only."""
+            data = request.get_json(silent=True) or {}
+            permissions = data.get('permissions')
+            allowed = {'read', 'control', 'admin'}
+            if not isinstance(permissions, list) or not all(str(item).lower() in allowed for item in permissions):
+                return jsonify({'success': False, 'error': 'permissions must be a list containing read, control, and/or admin'}), 400
+            self.operator_permissions = {str(item).lower() for item in permissions}
+            env_path = self.project_root / 'config' / 'milumo.env'
+            lines = env_path.read_text(encoding='utf-8').splitlines() if env_path.exists() else []
+            kept = [line for line in lines if not line.startswith('MILUMO_OPERATOR_PERMISSIONS=')]
+            kept.append(f"MILUMO_OPERATOR_PERMISSIONS={','.join(sorted(self.operator_permissions))}")
+            env_path.parent.mkdir(parents=True, exist_ok=True)
+            temp_path = env_path.with_suffix('.env.tmp')
+            temp_path.write_text('\n'.join(kept) + '\n', encoding='utf-8')
+            os.chmod(temp_path, 0o600)
+            os.replace(temp_path, env_path)
+            return jsonify({'success': True, 'operator_permissions': sorted(self.operator_permissions)})
+
+        @self.app.route('/downloads/milumo-admin-skill.zip', methods=['GET'])
+        def download_admin_skill():
+            """Download the credential-free MiLumo administration skill."""
+            skill_dir = self.project_root / 'skills' / 'milumo-admin'
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                if skill_dir.is_dir():
+                    for path in sorted(skill_dir.rglob('*')):
+                        if path.is_file():
+                            archive.write(path, f'milumo-admin/{path.relative_to(skill_dir)}')
+            buf.seek(0)
+            return send_file(buf, mimetype='application/zip', as_attachment=True, download_name='milumo-admin-skill.zip')
 
         @self.app.route('/', methods=['GET'])
         def root():
@@ -159,7 +604,8 @@ class RestAPIServer:
 
             endpoints = [
                 '/health',
-                '/status'
+                '/status',
+                '/automations'
             ]
             
             if self.alexa_device_manager:
@@ -189,6 +635,21 @@ class RestAPIServer:
                     '/oauth/token',
                     '/oauth/login',
                     '/oauth/health'
+                ])
+
+            if self.notification_manager:
+                endpoints.extend([
+                    '/notify',
+                    '/notify/config'
+                ])
+
+            if self.alexa_tts_manager:
+                endpoints.extend([
+                    '/alexa/say',
+                    '/alexa/say/status',
+                    '/alexa/say/devices',
+                    '/alexa/say/config',
+                    '/alexa/say/auth',
                 ])
 
             return jsonify({
@@ -285,11 +746,13 @@ class RestAPIServer:
 
             try:
                 endpoints = self.alexa_smarthome_bridge.preview_endpoints()
+                discovery = self.alexa_smarthome_bridge.get_discovery_status()
                 return jsonify({
                     'success': True,
                     'enabled': True,
                     'endpoint_count': len(endpoints),
                     'endpoints': endpoints,
+                    'last_discovery': discovery,
                     'event_gateway': self.alexa_event_gateway.health_payload(
                         trigger_device_count=len(
                             self.alexa_event_gateway.build_trigger_endpoints(
@@ -403,6 +866,54 @@ class RestAPIServer:
                 'version': '2.0.0',
                 'bridge_service': service_health
             })
+
+        @self.app.route('/tuya/devices', methods=['GET'])
+        def get_tuya_devices():
+            """Return the last Tuya inventory without forcing a cloud refresh."""
+            if not self.tuya_client:
+                return jsonify({
+                    'success': False,
+                    'error': 'Tuya integration is not configured on this server'
+                }), 503
+            devices = getattr(self, '_tuya_devices_cache', [])
+            return jsonify({'success': True, 'devices': devices, 'count': len(devices), 'cached': bool(devices)})
+
+        @self.app.route('/tuya/refresh', methods=['POST'])
+        def refresh_tuya_devices():
+            """Refresh Tuya inventory; do not auto-create Siri devices."""
+            if not self.tuya_client:
+                return jsonify({
+                    'success': False,
+                    'error': 'Tuya integration is not configured on this server'
+                }), 503
+            try:
+                discovered = self.tuya_client.get_devices()
+                configured_ids = {
+                    device.tuya_device_id
+                    for device in (self.alexa_device_manager.get_devices() if self.alexa_device_manager else [])
+                    if device.tuya_device_id
+                }
+                inventory = []
+                for device in discovered:
+                    device_id = str(device.get('id', '')).strip()
+                    inventory.append({
+                        'id': device_id,
+                        'name': device.get('name', ''),
+                        'category': device.get('category', ''),
+                        'product_id': device.get('product_id', ''),
+                        'online': device.get('online'),
+                        'configured_in_milumo': device_id in configured_ids,
+                    })
+                self._tuya_devices_cache = inventory
+                return jsonify({
+                    'success': True,
+                    'devices': inventory,
+                    'count': len(inventory),
+                    'message': 'Tuya inventory refreshed. New Siri devices still require a name and mapping.'
+                })
+            except Exception as exc:
+                logger.error("Error refreshing Tuya inventory: %s", exc)
+                return jsonify({'success': False, 'error': str(exc)}), 502
         
         # Device management endpoints
         @self.app.route('/alexa-devices', methods=['GET'])
@@ -430,6 +941,91 @@ class RestAPIServer:
                     'success': False,
                     'error': str(e)
                 }), 500
+
+        @self.app.route('/integrations/default-browser/import', methods=['POST'])
+        def import_default_browser_channels():
+            """Import Default Browser tab shortcuts into an existing TV device."""
+            if not self.alexa_device_manager:
+                return jsonify({'success': False, 'error': 'Alexa device manager is not available on this server'}), 503
+            data = request.get_json(silent=True) or {}
+            base_url = str(data.get('base_url') or '').strip().rstrip('/')
+            remote_token = str(data.get('token') or '').strip()
+            device_name = str(data.get('device_name') or '').strip()
+            parsed = urlparse(base_url)
+            if parsed.scheme not in {'http', 'https'} or not parsed.netloc:
+                return jsonify({'success': False, 'error': 'base_url must be an http(s) URL'}), 400
+            if not remote_token:
+                return jsonify({'success': False, 'error': 'Default Browser remote-control token is required'}), 400
+            if not device_name:
+                return jsonify({'success': False, 'error': 'device_name is required'}), 400
+
+            device = next(
+                (item for item in self.alexa_device_manager.get_devices() if item.name == device_name),
+                None,
+            )
+            if device is None:
+                return jsonify({'success': False, 'error': f"Device '{device_name}' not found"}), 404
+            if device.type != 'tv':
+                return jsonify({'success': False, 'error': f"Device '{device_name}' must have type 'tv'"}), 422
+
+            try:
+                response = requests.get(
+                    urljoin(base_url + '/', '/remote/config'),
+                    headers={'Authorization': f'Bearer {remote_token}'},
+                    timeout=10,
+                )
+                response.raise_for_status()
+                remote_config = response.json()
+            except Exception as exc:
+                logger.warning("Default Browser channel import failed from %s: %s", base_url, exc)
+                return jsonify({'success': False, 'error': f'Unable to read Default Browser configuration: {exc}'}), 502
+
+            raw_channels = remote_config.get('channels') if isinstance(remote_config, dict) else None
+            if not isinstance(raw_channels, list):
+                return jsonify({'success': False, 'error': 'Default Browser returned no channel list'}), 422
+
+            imported_channels: Dict[str, Dict[str, Any]] = {}
+            for item in raw_channels:
+                if not isinstance(item, dict):
+                    continue
+                number = str(item.get('number') or '').strip()
+                name = str(item.get('name') or '').strip()
+                path = str(item.get('path') or '').strip()
+                if not number or not name or not path or not path.startswith('/remote/channel/'):
+                    continue
+                channel_url = urljoin(base_url + '/', path.lstrip('/'))
+                imported_channels[number] = {
+                    'type': 'url',
+                    'name': name,
+                    'url': channel_url,
+                    'headers': {'Authorization': f'Bearer {remote_token}'},
+                    'shortcut_id': str(item.get('shortcutId') or '').strip(),
+                    'aliases': [str(alias).strip() for alias in (item.get('aliases') or []) if str(alias).strip()],
+                    'source': 'default-browser',
+                }
+
+            if not imported_channels:
+                return jsonify({'success': False, 'error': 'Default Browser returned no usable channels'}), 422
+
+            if not self.alexa_device_manager.update_device(
+                name=device_name,
+                channels=imported_channels,
+            ):
+                return jsonify({'success': False, 'error': f"Failed to update device '{device_name}'"}), 400
+            self.audit_log.record(
+                'default_browser_channel_import',
+                device=device_name,
+                source=base_url,
+                channel_count=len(imported_channels),
+                success=True,
+            )
+            return jsonify({
+                'success': True,
+                'device_name': device_name,
+                'channel_count': len(imported_channels),
+                'channels': imported_channels,
+                'message': f"Imported {len(imported_channels)} Default Browser channels into '{device_name}'",
+            })
         
         @self.app.route('/alexa-devices', methods=['POST'])
         def add_alexa_device():
@@ -452,15 +1048,38 @@ class RestAPIServer:
                         raise BadRequest(f"Missing required field: {field}")
                 
                 device_type = str(data.get('type', '')).strip().lower()
-                if device_type != 'group' and 'commands' not in data:
+                if device_type != 'group' and 'commands' not in data and not data.get('tuya_device_id'):
                     raise BadRequest("Missing required field: commands")
+
+                candidate = {
+                    'name': data.get('name'),
+                    'type': data.get('type'),
+                    'commands': data.get('commands', {}),
+                    'channels': data.get('channels', {}),
+                    'members': data.get('members', []),
+                }
+                candidate.update({key: data[key] for key in (
+                    'tuya_device_id', 'tuya_switch_code', 'tuya_ir_remote_id',
+                    'tuya_ir_category_id', 'tuya_ir_key_on', 'tuya_ir_key_off',
+                    'tuya_ir_raw', 'tuya_ir_key_id_on', 'tuya_ir_key_id_off',
+                    'alexa_exclude') if key in data})
+                existing = [device.to_dict() for device in self.alexa_device_manager.get_devices()]
+                errors = validate_devices_config({'alexa_devices': existing + [candidate]})
+                if errors:
+                    return jsonify({'success': False, 'error': 'Validation failed', 'validation_errors': errors}), 422
                 
                 # Add device
                 success = self.alexa_device_manager.add_device(
                     name=data['name'],
                     device_type=data['type'],
                     commands=data.get('commands'),
-                    members=data.get('members')
+                    channels=data.get('channels'),
+                    members=data.get('members'),
+                    **{key: data[key] for key in (
+                        'tuya_device_id', 'tuya_switch_code', 'tuya_ir_remote_id',
+                        'tuya_ir_category_id', 'tuya_ir_key_on', 'tuya_ir_key_off',
+                        'tuya_ir_raw', 'tuya_ir_key_id_on', 'tuya_ir_key_id_off',
+                        'alexa_exclude') if key in data},
                 )
                 
                 if success:
@@ -499,13 +1118,32 @@ class RestAPIServer:
                 data = request.get_json()
                 if not data:
                     raise BadRequest("JSON data required")
+
+                existing_devices = [device.to_dict() for device in self.alexa_device_manager.get_devices()]
+                current = next((device for device in existing_devices if device.get('name') == device_name), None)
+                if current is None:
+                    return jsonify({'success': False, 'error': f"Device '{device_name}' not found"}), 404
+                current.update({key: data[key] for key in (
+                    'type', 'commands', 'channels', 'members', 'tuya_device_id', 'tuya_switch_code',
+                    'tuya_ir_remote_id', 'tuya_ir_category_id', 'tuya_ir_key_on',
+                    'tuya_ir_key_off', 'tuya_ir_raw', 'tuya_ir_key_id_on',
+                    'tuya_ir_key_id_off', 'alexa_exclude') if key in data})
+                errors = validate_devices_config({'alexa_devices': existing_devices})
+                if errors:
+                    return jsonify({'success': False, 'error': 'Validation failed', 'validation_errors': errors}), 422
                 
                 # Update device
                 success = self.alexa_device_manager.update_device(
                     name=device_name,
                     device_type=data.get('type'),
                     commands=data.get('commands'),
-                    members=data.get('members')
+                    channels=data.get('channels'),
+                    members=data.get('members'),
+                    **{key: data[key] for key in (
+                        'tuya_device_id', 'tuya_switch_code', 'tuya_ir_remote_id',
+                        'tuya_ir_category_id', 'tuya_ir_key_on', 'tuya_ir_key_off',
+                        'tuya_ir_raw', 'tuya_ir_key_id_on', 'tuya_ir_key_id_off',
+                        'alexa_exclude') if key in data},
                 )
                 
                 if success:
@@ -580,7 +1218,19 @@ class RestAPIServer:
                 
                 command = data['command']
                 logger.info(f"🎯 REST API: Executing command '{command}' for device '{device_name}'")
-                success = self.alexa_device_manager.execute_alexa_command(device_name, command)
+                message = data.get('message')
+                if message is not None:
+                    logger.info(
+                        "REST API: Message override provided for device '%s': %r",
+                        device_name,
+                        message,
+                    )
+                success = self.alexa_device_manager.execute_alexa_command(
+                    device_name,
+                    command,
+                    message=message,
+                )
+                self.audit_log.record('device_command', device=device_name, command=command, success=success, source='management_api')
                 
                 if success:
                     logger.info(f"✅ REST API: Command '{command}' executed successfully for device '{device_name}'")
@@ -606,6 +1256,62 @@ class RestAPIServer:
                     'success': False,
                     'error': str(e)
                 }), 500
+
+        @self.app.route('/alexa-devices/<device_name>/channel', methods=['POST'])
+        def select_device_channel(device_name: str):
+            """Select a configured channel without exposing its URL or headers."""
+            if not self.alexa_device_manager:
+                return jsonify({'success': False, 'error': 'Alexa device manager is not available'}), 503
+            data = request.get_json(silent=True) or {}
+            channel = str(data.get('channel') or '').strip()
+            if not channel:
+                return jsonify({'success': False, 'error': "JSON field 'channel' is required"}), 400
+            try:
+                selected = self.alexa_device_manager.execute_channel(device_name, [channel])
+                if not selected:
+                    return jsonify({'success': False, 'error': f"Channel '{channel}' was not found or failed"}), 400
+                key, config = selected
+                self.audit_log.record('device_channel', device=device_name, channel=key, success=True, source='management_api')
+                return jsonify({
+                    'success': True,
+                    'device': device_name,
+                    'channel': key,
+                    'name': str(config.get('name') or key),
+                })
+            except Exception as exc:
+                logger.error("Error selecting channel '%s' for '%s': %s", channel, device_name, exc)
+                return jsonify({'success': False, 'error': str(exc)}), 500
+
+        @self.app.route('/alexa-devices/<device_name>/toggle', methods=['POST'])
+        def toggle_device(device_name: str):
+            """Press a shared IR Power key only for explicitly toggle-only devices."""
+            if not self.alexa_device_manager:
+                return jsonify({'success': False, 'error': 'Alexa device manager is not available'}), 503
+            try:
+                success = self.alexa_device_manager.toggle_device(device_name)
+                self.audit_log.record('device_toggle', device=device_name, success=success, source='management_api')
+                if not success:
+                    return jsonify({'success': False, 'error': f"Device '{device_name}' is not toggle-only or failed"}), 400
+                return jsonify({'success': True, 'device': device_name, 'command': 'toggle'})
+            except Exception as exc:
+                logger.error("Error toggling '%s': %s", device_name, exc)
+                return jsonify({'success': False, 'error': str(exc)}), 500
+
+        @self.app.route('/alexa-devices/<device_name>/state', methods=['GET'])
+        def get_device_state(device_name: str):
+            """Return a device state only when the manager can resolve one."""
+            if not self.alexa_device_manager:
+                return jsonify({'success': False, 'error': 'Alexa device manager is not available'}), 503
+            if self.alexa_device_manager.get_device(device_name) is None:
+                return jsonify({'success': False, 'error': f"Device '{device_name}' not found"}), 404
+            try:
+                state = self.alexa_device_manager.get_device_state(device_name)
+                if state is None:
+                    return jsonify({'success': False, 'error': f"State for '{device_name}' is unavailable"}), 503
+                return jsonify({'success': True, 'device': device_name, 'is_on': bool(state)})
+            except Exception as exc:
+                logger.error("Error reading state for '%s': %s", device_name, exc)
+                return jsonify({'success': False, 'error': str(exc)}), 500
 
         @self.app.route('/hue-lights', methods=['GET'])
         def get_hue_lights():
@@ -726,6 +1432,262 @@ class RestAPIServer:
                     'error': f"Failed to set Hue light '{light_id}' state: {exc}"
                 }), 500
 
+        if self.notification_manager:
+            self._setup_notification_routes()
+            logger.info("Notification API routes registered")
+
+        if self.alexa_tts_manager:
+            self._setup_tts_routes()
+            logger.info("Alexa TTS API routes registered")
+
+        self._setup_automation_routes()
+        logger.info("Tuya automation API routes registered")
+
+    def _automation_config_path(self) -> Path:
+        return self.project_root / 'config' / 'automations.json'
+
+    @staticmethod
+    def _default_automation_config() -> Dict[str, Any]:
+        return {'poll_interval_seconds': 5, 'automations': []}
+
+    @staticmethod
+    def _validate_automation_config(config: Any) -> Optional[str]:
+        if not isinstance(config, dict):
+            return 'Automation config must be a JSON object'
+        interval = config.get('poll_interval_seconds', 5)
+        try:
+            if float(interval) <= 0:
+                return 'poll_interval_seconds must be greater than zero'
+        except (TypeError, ValueError):
+            return 'poll_interval_seconds must be a number'
+        rules = config.get('automations', [])
+        if not isinstance(rules, list):
+            return 'automations must be a list'
+        for index, rule in enumerate(rules):
+            if not isinstance(rule, dict):
+                return f'automations[{index}] must be an object'
+            if not rule.get('enabled', True):
+                continue
+            for field in ('device_id', 'datapoint'):
+                if not isinstance(rule.get(field), str) or not rule[field].strip():
+                    return f'automations[{index}].{field} is required for enabled rules'
+            if 'value' not in rule:
+                return f'automations[{index}].value is required for enabled rules'
+            for action_name, text_key in (('ntfy', 'message'), ('alexa', 'text')):
+                action = rule.get(action_name)
+                if action is not None:
+                    if not isinstance(action, dict):
+                        return f'automations[{index}].{action_name} must be an object'
+                    if not isinstance(action.get(text_key), str) or not action[text_key].strip():
+                        return f'automations[{index}].{action_name}.{text_key} is required'
+        return None
+
+    def _setup_automation_routes(self) -> None:
+        @self.app.route('/automations', methods=['GET'])
+        def get_automations():
+            path = self._automation_config_path()
+            try:
+                if path.exists():
+                    with path.open(encoding='utf-8') as handle:
+                        config = json.load(handle)
+                else:
+                    config = self._default_automation_config()
+                error = self._validate_automation_config(config)
+                if error:
+                    return jsonify({'success': False, 'error': error}), 500
+                monitor = getattr(self.bridge_ref, 'tuya_event_monitor', None)
+                return jsonify({
+                    'success': True,
+                    'config': config,
+                    'monitor': {
+                        'running': bool(monitor and monitor._thread and monitor._thread.is_alive()),
+                        'rules_loaded': len(monitor.automations) if monitor else 0,
+                    },
+                })
+            except Exception as exc:
+                logger.error('Failed to read automation config: %s', exc)
+                return jsonify({'success': False, 'error': str(exc)}), 500
+
+        @self.app.route('/automations', methods=['PUT'])
+        def update_automations():
+            config = request.get_json(silent=True)
+            error = self._validate_automation_config(config)
+            if error:
+                return jsonify({'success': False, 'error': error}), 400
+            path = self._automation_config_path()
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(
+                    mode='w', encoding='utf-8', dir=str(path.parent),
+                    prefix='.automations-', suffix='.tmp', delete=False,
+                ) as handle:
+                    json.dump(config, handle, indent=2, ensure_ascii=False)
+                    handle.write('\n')
+                    temp_path = Path(handle.name)
+                os.replace(temp_path, path)
+                monitor = getattr(self.bridge_ref, 'tuya_event_monitor', None)
+                if monitor:
+                    monitor.reload_config()
+                return jsonify({
+                    'success': True,
+                    'config': config,
+                    'message': 'Automation configuration saved and reloaded',
+                })
+            except Exception as exc:
+                try:
+                    if 'temp_path' in locals() and temp_path.exists():
+                        temp_path.unlink()
+                except OSError:
+                    pass
+                logger.error('Failed to save automation config: %s', exc)
+                return jsonify({'success': False, 'error': str(exc)}), 500
+
+    def _register_hue_group_handler(self) -> None:
+        """Register (or re-register) the Hue group member handler on the device manager."""
+        if not self.alexa_device_manager:
+            return
+        try:
+            self.alexa_device_manager.register_group_member_handler(
+                'hue', self._execute_hue_group_member
+            )
+        except Exception as exc:
+            logger.error(f"Failed to register Hue group handler: {exc}")
+
+    def build_connections_snapshot(self) -> Dict[str, Any]:
+        """Build the Connections panel payload."""
+        lan_ip = self._guess_lan_ipv4()
+        hostname = 'raspberrypi.local'
+        admin_url_env = os.environ.get('MILUMO_PUBLIC_ADMIN_URL', '').strip()
+        admin_url_local = f"http://{hostname}:{self.port}/"
+        admin_url_ip = f"http://{lan_ip}:{self.port}/" if lan_ip else None
+        # Prefer IP for ntfy click / support links when .local is flaky.
+        admin_url = admin_url_env or admin_url_ip or admin_url_local
+
+        hue_reconnect_status = None
+        if self.bridge_ref is not None:
+            mgr = getattr(self.bridge_ref, 'hue_reconnect_manager', None)
+            if mgr is not None and hasattr(mgr, 'get_status'):
+                try:
+                    hue_reconnect_status = mgr.get_status()
+                except Exception as exc:
+                    hue_reconnect_status = {'error': str(exc)}
+
+        with self._tts_auth_lock:
+            tts_job = dict(self._tts_auth_job)
+
+        network = {
+            'lan_ip': lan_ip,
+            'hostname': hostname,
+            'api_port': self.port,
+            'admin_url': admin_url,
+            'admin_url_ip': admin_url_ip,
+            'admin_url_local': admin_url_local,
+            'tts_proxy_url': f"http://{lan_ip}:3001/" if lan_ip else None,
+            'hint': (
+                'If raspberrypi.local fails on iPhone/Mac, open the LAN IP URL instead.'
+            ),
+        }
+
+        if build_connection_snapshot is None:
+            return {
+                'success': False,
+                'error': 'connection_health module unavailable',
+                'overall': 'error',
+                'services': {},
+                'issues': [],
+                'network': network,
+            }
+
+        snap = build_connection_snapshot(
+            hue_client=self.hue_client,
+            hue_reconnect_status=hue_reconnect_status,
+            tuya_client=self.tuya_client,
+            alexa_tts_manager=self.alexa_tts_manager,
+            alexa_event_gateway=self.alexa_event_gateway,
+            alexa_device_manager=self.alexa_device_manager,
+            notification_manager=self.notification_manager,
+            tts_auth_job=tts_job,
+            admin_url=admin_url,
+        )
+        snap['network'] = network
+        # Keep top-level admin_url in sync with preferred link.
+        snap['admin_url'] = admin_url
+
+        # Last Alexa “discover devices” request (admin visibility).
+        discovery: Dict[str, Any] = {
+            'last_at': None,
+            'endpoint_count': 0,
+            'message': 'Alexa Smart Home bridge unavailable',
+        }
+        if self.alexa_smarthome_bridge is not None:
+            try:
+                discovery = self.alexa_smarthome_bridge.get_discovery_status()
+            except Exception as exc:
+                discovery = {
+                    'last_at': None,
+                    'endpoint_count': 0,
+                    'message': f'Failed to read discovery status: {exc}',
+                    'error': str(exc),
+                }
+        snap['alexa_discovery'] = discovery
+        services = snap.setdefault('services', {})
+        last_at = discovery.get('last_at')
+        endpoint_count = discovery.get('endpoint_count') or 0
+        tv_count = discovery.get('tv_count') or 0
+        if last_at:
+            detail = (
+                f"Last Discover {last_at} · returned {endpoint_count} endpoint(s)"
+                f" · TV {tv_count} · SWITCH {discovery.get('switch_count') or 0}"
+                f" · LIGHT {discovery.get('light_count') or 0}"
+            )
+            if discovery.get('current_endpoint_count') is not None:
+                detail += f" · would advertise {discovery.get('current_endpoint_count')} now"
+            state = 'ok'
+            ok = True
+        else:
+            detail = discovery.get('message') or 'No Alexa Discover received yet'
+            state = 'unknown'
+            ok = False
+        services['alexa_discovery'] = {
+            'id': 'alexa_discovery',
+            'name': 'Alexa Discover devices',
+            'state': state,
+            'ok': ok,
+            'detail': detail,
+            'status': discovery,
+        }
+
+        recent_notifications: list = []
+        notifications_service = services.get('notifications') or {}
+        if isinstance(notifications_service.get('recent'), list):
+            recent_notifications = notifications_service['recent']
+        elif self.notification_manager is not None:
+            try:
+                recent_notifications = self.notification_manager.recent(limit=30)
+            except Exception as exc:
+                logger.warning("Failed to load notification history: %s", exc)
+        snap['recent_notifications'] = recent_notifications
+        return snap
+
+    def attach_connection_health(self, health_service: Any) -> None:
+        self.connection_health = health_service
+
+    def set_hue_client(self, hue_client: Any) -> None:
+        """
+        Hot-wire a Hue client after background reconnect.
+
+        Updates REST routes and the Alexa Smart Home bridge so discovery and
+        group members (kind: hue) work without a process restart.
+        """
+        self.hue_client = hue_client
+        if self.alexa_smarthome_bridge is not None:
+            self.alexa_smarthome_bridge.hue_client = hue_client
+        if hue_client is not None:
+            self._register_hue_group_handler()
+            logger.info("REST API / Alexa Smart Home Hue client updated after reconnect")
+        else:
+            logger.warning("REST API Hue client cleared")
+
     def _execute_hue_group_member(self, command: str, member: Any) -> bool:
         """Handle Hue group member execution for group commands."""
         if not self.hue_client:
@@ -797,8 +1759,481 @@ class RestAPIServer:
             'reachable': bool(light_data.get('reachable', True))
         }
 
+    def _setup_notification_routes(self) -> None:
+        @self.app.route('/notify', methods=['POST'])
+        def send_notification():
+            if not self.notification_manager:
+                return jsonify({
+                    'success': False,
+                    'error': 'Notification manager is not available'
+                }), 503
+            if not self.notification_manager.is_enabled():
+                return jsonify({
+                    'success': False,
+                    'error': 'Notifications are not configured. Enable them in config/notifications.json'
+                }), 503
+            data = request.get_json(silent=True)
+            if not data or 'message' not in data:
+                return jsonify({
+                    'success': False,
+                    'error': 'Missing required field: message'
+                }), 400
+            success = self.notification_manager.send(
+                message=data['message'],
+                title=data.get('title'),
+                priority=data.get('priority'),
+                tags=data.get('tags'),
+                click_url=data.get('click_url'),
+                attach_url=data.get('attach_url'),
+                source='management_api',
+            )
+            return jsonify({
+                'success': success,
+                'message': 'Notification sent' if success else 'Failed to send notification'
+            }), 200 if success else 500
+
+        @self.app.route('/notify/history', methods=['GET'])
+        def notification_history():
+            """Recent ntfy notifications for the admin panel history card."""
+            if not self.notification_manager:
+                return jsonify({
+                    'success': False,
+                    'error': 'Notification manager not available',
+                    'notifications': [],
+                }), 503
+            limit = request.args.get('limit', default=40, type=int)
+            notifications = self.notification_manager.recent(limit=limit or 40)
+            return jsonify({
+                'success': True,
+                'count': len(notifications),
+                'notifications': notifications,
+            })
+
+        @self.app.route('/notify/config', methods=['GET'])
+        def get_notification_config():
+            if not self.notification_manager:
+                return jsonify({
+                    'success': False,
+                    'error': 'Notification manager is not available'
+                }), 503
+            return jsonify({
+                'success': True,
+                'config': self.notification_manager.get_config()
+            })
+
+        @self.app.route('/notify/config', methods=['PUT'])
+        def update_notification_config():
+            if not self.notification_manager:
+                return jsonify({
+                    'success': False,
+                    'error': 'Notification manager is not available'
+                }), 503
+            data = request.get_json(silent=True)
+            if not data:
+                return jsonify({'success': False, 'error': 'JSON body required'}), 400
+            self.notification_manager.update_config(data)
+            return jsonify({'success': True, 'config': self.notification_manager.get_config()})
+
+    def _setup_tts_routes(self) -> None:
+        @self.app.route('/alexa/say', methods=['POST'])
+        def alexa_say():
+            if not self.alexa_tts_manager:
+                return jsonify({
+                    'success': False,
+                    'error': 'Alexa TTS manager is not available'
+                }), 503
+            if not self.alexa_tts_manager.is_available():
+                return jsonify({
+                    'success': False,
+                    'error': (
+                        'Alexa TTS is not configured. Set config/alexa_tts.json and '
+                        'run POST /alexa/say/auth once if Amazon cookie is missing.'
+                    )
+                }), 503
+            data = request.get_json(silent=True)
+            if not data or 'text' not in data:
+                return jsonify({
+                    'success': False,
+                    'error': 'Missing required field: text'
+                }), 400
+            success = self.alexa_tts_manager.speak(
+                text=data['text'],
+                device=data.get('device'),
+                language=data.get('language'),
+            )
+            return jsonify({
+                'success': success,
+                'message': 'Alexa TTS sent' if success else 'Failed to send TTS'
+            }), 200 if success else 500
+
+        @self.app.route('/alexa/say/status', methods=['GET'])
+        def alexa_say_status():
+            if not self.alexa_tts_manager:
+                return jsonify({
+                    'success': False,
+                    'error': 'Alexa TTS manager is not available'
+                }), 503
+            return jsonify({
+                'success': True,
+                'status': self.alexa_tts_manager.get_status()
+            })
+
+        @self.app.route('/alexa/say/devices', methods=['GET'])
+        def alexa_say_devices():
+            """List Echo devices that can receive TTS (uses saved Amazon cookie)."""
+            if not self.alexa_tts_manager:
+                return jsonify({
+                    'success': False,
+                    'error': 'Alexa TTS manager is not available',
+                    'devices': [],
+                }), 503
+            if not self.alexa_tts_manager.is_available():
+                return jsonify({
+                    'success': False,
+                    'error': 'Alexa TTS is not available (enable config + cookie)',
+                    'devices': [],
+                }), 503
+            result = self.alexa_tts_manager.list_devices()
+            status = 200 if result.get('success') else 500
+            return jsonify(result), status
+
+        @self.app.route('/alexa/say/config', methods=['GET'])
+        def alexa_say_config_get():
+            if not self.alexa_tts_manager:
+                return jsonify({
+                    'success': False,
+                    'error': 'Alexa TTS manager is not available'
+                }), 503
+            return jsonify({
+                'success': True,
+                'config': self.alexa_tts_manager.get_config()
+            })
+
+        @self.app.route('/alexa/say/config', methods=['PUT'])
+        def alexa_say_config_put():
+            if not self.alexa_tts_manager:
+                return jsonify({
+                    'success': False,
+                    'error': 'Alexa TTS manager is not available'
+                }), 503
+            data = request.get_json(silent=True) or {}
+            self.alexa_tts_manager.update_config(data)
+            return jsonify({
+                'success': True,
+                'config': self.alexa_tts_manager.get_config()
+            })
+
+        @self.app.route('/alexa/say/auth', methods=['POST'])
+        def alexa_say_auth():
+            """One-time Amazon login to create/refresh the TTS cookie.
+
+            Body (optional):
+              { "proxy": true, "timeout": 300, "async": true, "proxy_ip": "..." }
+
+            When proxy is true (default), speak.js starts a local browser proxy
+            (default http://<pi-lan-ip>:3001/). Open that URL, finish Amazon login
+            including 2FA, then the cookie is saved for headless TTS.
+
+            async=true (recommended for the admin UI) returns immediately with
+            proxy_url; poll GET /alexa/say/auth/status until finished.
+            """
+            if not self.alexa_tts_manager:
+                return jsonify({
+                    'success': False,
+                    'error': 'Alexa TTS manager is not available'
+                }), 503
+            data = request.get_json(silent=True) or {}
+            proxy = data.get('proxy', True)
+            timeout = int(data.get('timeout', 300))
+            proxy_port = int(data.get('proxy_port', data.get('proxyPort', 3001)))
+            async_mode = bool(data.get('async', True))
+            # Prefer LAN IPv4 over .local hostnames (broken on many phones).
+            proxy_ip = self._resolve_tts_proxy_ip(
+                data.get('proxy_ip') or data.get('proxyOwnIp')
+            ) if proxy else None
+            proxy_url = f"http://{proxy_ip}:{proxy_port}/" if proxy and proxy_ip else None
+
+            if not async_mode:
+                result = self.alexa_tts_manager.authenticate(
+                    proxy=bool(proxy),
+                    timeout=timeout,
+                    proxy_ip=proxy_ip,
+                    proxy_port=proxy_port,
+                )
+                status = 200 if result.get('success') else 500
+                if proxy_url and 'proxy_url' not in result:
+                    result = dict(result)
+                    result['proxy_url'] = proxy_url
+                return jsonify(result), status
+
+            with self._tts_auth_lock:
+                if self._tts_auth_job.get('state') == 'running':
+                    return jsonify({
+                        'success': True,
+                        'started': False,
+                        'message': 'Authentication already in progress',
+                        'job': dict(self._tts_auth_job),
+                    }), 202
+
+                import time as _time
+                self._tts_auth_job = {
+                    'state': 'running',
+                    'proxy_url': proxy_url,
+                    'proxy_ip': proxy_ip,
+                    'proxy_port': proxy_port,
+                    'started_at': _time.time(),
+                    'finished_at': None,
+                    'success': None,
+                    'error': None,
+                    'result': None,
+                    'guide': [
+                        f'Open {proxy_url} on a device on the same Wi‑Fi',
+                        'Sign in to Amazon and complete 2FA if asked',
+                        'Wait here until status becomes success',
+                        'Then run Test TTS from the Connections panel',
+                    ],
+                }
+
+            def _run_auth() -> None:
+                import time as _time
+                try:
+                    result = self.alexa_tts_manager.authenticate(
+                        proxy=bool(proxy),
+                        timeout=timeout,
+                        proxy_ip=proxy_ip,
+                        proxy_port=proxy_port,
+                    )
+                    with self._tts_auth_lock:
+                        self._tts_auth_job.update({
+                            'state': 'success' if result.get('success') else 'failed',
+                            'success': bool(result.get('success')),
+                            'error': result.get('error'),
+                            'result': result,
+                            'finished_at': _time.time(),
+                            'proxy_url': proxy_url,
+                        })
+                except Exception as exc:
+                    with self._tts_auth_lock:
+                        self._tts_auth_job.update({
+                            'state': 'failed',
+                            'success': False,
+                            'error': str(exc),
+                            'finished_at': _time.time(),
+                        })
+
+            threading.Thread(target=_run_auth, name='alexa-tts-auth', daemon=True).start()
+            return jsonify({
+                'success': True,
+                'started': True,
+                'message': (
+                    f'Browser login proxy starting. Open {proxy_url} and finish Amazon login.'
+                    if proxy_url else 'Authentication started.'
+                ),
+                'job': dict(self._tts_auth_job),
+            }), 202
+
+        @self.app.route('/alexa/say/auth/status', methods=['GET'])
+        def alexa_say_auth_status():
+            with self._tts_auth_lock:
+                job = dict(self._tts_auth_job)
+            return jsonify({'success': True, 'job': job})
+
+        @self.app.route('/connections', methods=['GET'])
+        def connections_status():
+            """Unified connection health for the admin Connections panel."""
+            snap = self.build_connections_snapshot()
+            if self.connection_health is not None:
+                snap['watchdog'] = self.connection_health.get_watchdog_status()
+            return jsonify(snap)
+
+        @self.app.route('/connections/check', methods=['POST'])
+        def connections_check():
+            """Force a health check and send ntfy alerts for open issues."""
+            if self.connection_health is None:
+                snap = self.build_connections_snapshot()
+                return jsonify({**snap, 'notified': False, 'message': 'Watchdog not running'})
+            snap = self.connection_health.check_and_notify()
+            snap['watchdog'] = self.connection_health.get_watchdog_status()
+            snap['notified'] = True
+            return jsonify(snap)
+
     def _setup_additional_routes(self):
         """Setup additional API routes for MP3, status, yt-dlp resolver."""
+
+
+        # ---- Tampermonkey userscripts (secret path token; no Bearer header) ----
+        @self.app.route('/tm/<token>/', methods=['GET'])
+        @self.app.route('/tm/<token>', methods=['GET'])
+        def tm_scripts_index(token):
+            """List published userscripts (requires path token)."""
+            if not self.tm_scripts_token:
+                return jsonify({
+                    'success': False,
+                    'error': 'Tampermonkey userscript publishing is not configured (TM_SCRIPTS_TOKEN)',
+                }), 503
+            if not self._tm_token_ok(token):
+                return jsonify({'success': False, 'error': 'Not found'}), 404
+
+            scripts = self._tm_list_scripts()
+            items = [
+                {
+                    'name': name,
+                    'url': self._tm_script_public_url(token, name),
+                }
+                for name in scripts
+            ]
+            return jsonify({
+                'success': True,
+                'count': len(items),
+                'scripts': items,
+                'export_zip': f"{self._tm_public_origin()}/tm/{token}/export.zip",
+                'note': (
+                    'Open a script raw URL in Chrome to install, or download export.zip '
+                    'and use Tampermonkey → Utilities → Import from file.'
+                ),
+            })
+
+        @self.app.route('/tm/<token>/scripts/<path:filename>', methods=['GET'])
+        def tm_serve_script(token, filename):
+            """Serve one .user.js with @downloadURL/@updateURL rewritten to this host."""
+            if not self.tm_scripts_token:
+                return jsonify({
+                    'success': False,
+                    'error': 'Tampermonkey userscript publishing is not configured',
+                }), 503
+            if not self._tm_token_ok(token):
+                return jsonify({'success': False, 'error': 'Not found'}), 404
+
+            # Reject anything that looks like a path (we only publish flat basenames).
+            if '/' in filename or '\\' in filename or '..' in filename:
+                return jsonify({'success': False, 'error': 'Invalid script name'}), 400
+            filename = Path(filename).name
+            content, err = self._tm_read_rewritten_script(token, filename)
+            if err:
+                status = 400 if err.startswith('Invalid') else 404
+                return jsonify({'success': False, 'error': err}), status
+
+            return Response(
+                content,
+                mimetype='text/javascript; charset=utf-8',
+                headers={
+                    'Cache-Control': 'no-cache',
+                    'X-Content-Type-Options': 'nosniff',
+                },
+            )
+
+        @self.app.route('/tm/<token>/export.zip', methods=['GET'])
+        def tm_export_zip(token):
+            """Zip of all scripts with Pi update URLs — import in Tampermonkey."""
+            if not self.tm_scripts_token:
+                return jsonify({
+                    'success': False,
+                    'error': 'Tampermonkey userscript publishing is not configured',
+                }), 503
+            if not self._tm_token_ok(token):
+                return jsonify({'success': False, 'error': 'Not found'}), 404
+
+            if not self._tm_list_scripts():
+                return jsonify({
+                    'success': False,
+                    'error': 'No userscripts found on this server',
+                    'dir': str(self.tm_scripts_dir),
+                }), 404
+
+            data = self._tm_build_import_zip(token)
+            return Response(
+                data,
+                mimetype='application/zip',
+                headers={
+                    'Content-Disposition': 'attachment; filename="tampermonkey-import.zip"',
+                    'Cache-Control': 'no-cache',
+                },
+            )
+
+
+        @self.app.route('/mercadolibre/callback', methods=['GET'])
+        def mercadolibre_callback():
+            """Receive the Mercado Libre OAuth redirect from the public tunnel.
+
+            Token exchange is intentionally handled by the Mercado Libre
+            integration layer, once its client credentials and state storage
+            are configured. Never return the authorization code in the HTTP
+            response or logs.
+            """
+            error = (request.args.get('error') or '').strip()
+            if error:
+                logger.warning("Mercado Libre OAuth callback returned an error: %s", error)
+                return jsonify({
+                    'success': False,
+                    'provider': 'mercadolibre',
+                    'error': 'Mercado Libre authorization was denied',
+                }), 400
+
+            code = (request.args.get('code') or '').strip()
+            if not code:
+                return jsonify({
+                    'success': False,
+                    'provider': 'mercadolibre',
+                    'error': 'Missing authorization response',
+                }), 400
+
+            logger.info("Mercado Libre OAuth callback received an authorization code")
+            return jsonify({
+                'success': True,
+                'provider': 'mercadolibre',
+                'message': 'Mercado Libre authorization callback received',
+            })
+
+        @self.app.route('/mercadolibre/notifications', methods=['POST'])
+        def mercadolibre_notifications():
+            """Acknowledge Mercado Libre webhook notifications quickly.
+
+            Mercado Libre requires a public HTTPS endpoint that returns HTTP
+            200 promptly. The payload is intentionally not echoed back or
+            logged because it can contain order, user, and payment metadata.
+            Resource synchronization can be added behind this acknowledgement.
+            """
+            payload = request.get_json(silent=True)
+            if not isinstance(payload, dict):
+                payload = {}
+            logger.info(
+                "Mercado Libre notification received: topic=%s resource_present=%s",
+                payload.get('topic', 'unknown'),
+                bool(payload.get('resource')),
+            )
+            return jsonify({'success': True}), 200
+
+        @self.app.route('/diagnostics', methods=['GET'])
+        def diagnostics():
+            devices = self.alexa_device_manager.get_devices() if self.alexa_device_manager else []
+            device_health = {
+                device.name: self.alexa_device_manager.get_device_health(device.name)
+                for device in devices
+            } if self.alexa_device_manager else {}
+            discovery = (
+                self.alexa_smarthome_bridge.get_discovery_status()
+                if self.alexa_smarthome_bridge is not None
+                else None
+            )
+            return jsonify({
+                'success': True,
+                'management_token_configured': bool(self.management_token),
+                'tm_scripts_configured': bool(self.tm_scripts_token),
+                'tm_scripts_count': len(self._tm_list_scripts()) if self.tm_scripts_token else 0,
+                'api_host': self.host,
+                'devices': device_health,
+                'hue_available': bool(self.hue_client),
+                'alexa_discovery': discovery,
+            })
+
+        @self.app.route('/audit-log', methods=['GET'])
+        def audit_log():
+            limit = request.args.get('limit', default=100, type=int)
+            event = request.args.get('event', type=str)
+            events = self.audit_log.recent(limit)
+            if event:
+                events = [item for item in events if item.get('event') == event]
+            return jsonify({'success': True, 'events': events})
 
         # MP3 file management endpoints
         @self.app.route('/mp3-files', methods=['GET'])
@@ -1259,6 +2694,24 @@ class RestAPIServer:
             logger.error("Alexa trigger requested but Smart Home bridge is unavailable")
             return False
         return self.alexa_smarthome_bridge.send_trigger_event(device_name, command)
+
+    def _execute_alexa_say_command(self, device_name: str, _command: str, config: Dict[str, Any]) -> bool:
+        """Execute an Alexa TTS say command through the TTS manager."""
+        message = str(config.get('message', ''))
+        if not message.strip():
+            logger.info("Alexa say command '%s' is a no-op (empty message)", device_name)
+            return True
+        if not self.alexa_tts_manager or not self.alexa_tts_manager.is_available():
+            logger.error("Alexa say command '%s' requested but TTS manager is unavailable", device_name)
+            return False
+        device = config.get('device', '') or None
+        language = config.get('language') or None
+        method = "announcement" if device == "everyone" else None
+        if method:
+            device = None
+        logger.info("Alexa say command: '%s' message='%s' device=%s method=%s",
+                     device_name, message, device or '(default)', method or 'speak')
+        return bool(self.alexa_tts_manager.speak(text=message, device=device, language=language, method=method))
 
     def _resolve_service_name(self, configured_name: Optional[str]) -> Optional[str]:
         """

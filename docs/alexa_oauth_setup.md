@@ -13,6 +13,19 @@ For your chosen hostname `alexaapi.gic.mx`:
 - Login page test:
   - `https://alexaapi.gic.mx/oauth/login`
 
+Mercado Libre OAuth callback:
+
+- `https://alexaapi.gic.mx/mercadolibre/callback`
+
+Mercado Libre notifications callback:
+
+- `https://alexaapi.gic.mx/mercadolibre/notifications`
+
+Register the OAuth callback URI in the Mercado Libre application settings and
+set `MILUMO_MERCADOLIBRE_REDIRECT_URI` to that value in the Pi's
+`config/milumo.env`. Register the notifications callback URI in the separate
+notifications URL field.
+
 ## Pi Environment File
 
 Create `config/milumo.env` on the Raspberry Pi from [milumo.env.example](/Volumes/2tb%20Mac%20Pro%20M2/GitHub/MiLumoHomeKit/config/milumo.env.example).

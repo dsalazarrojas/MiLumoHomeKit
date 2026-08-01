@@ -10,6 +10,13 @@ http://raspberrypi.local:8081
 
 (Adjust host/port if the deployment uses different values.)
 
+Use `raspberrypi.local`, not `raspberry.local`. If the hostname is not
+resolvable, substitute the Pi's LAN IP. `GET /health` is public and is the
+first connectivity check; protected routes require an administrator or
+operator bearer token. Connection refused occurs before authentication and
+usually means the service is stopped, the Pi address changed, or the API is
+bound only to loopback.
+
 ---
 
 ### `POST /restart-bridge`
@@ -82,6 +89,11 @@ Key field: `bridge_service.active_state`
 ---
 
 ### Recommended App Flow
+
+When adding a Tuya device, refresh the inventory first with `POST /tuya/refresh`.
+After the user maps the new device or switch channel to a named MiLumo device,
+restart the bridge and poll `/health` until it is active. Inventory refresh
+alone does not create a HomeKit accessory.
 
 #### After add/edit/delete device
 

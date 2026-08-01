@@ -180,16 +180,39 @@ EOSERVICE
 print_success "Systemd service file created at $SERVICE_FILE"
 echo
 
+# Port 80 redirects http://raspberrypi.local to the UI on port 8081.
+REDIRECT_SERVICE_FILE="/etc/systemd/system/milumo-redirect.service"
+sudo tee "$REDIRECT_SERVICE_FILE" > /dev/null << EOREDIRECT
+[Unit]
+Description=MiLumo hostname redirect to the local web UI
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=$INSTALL_DIR
+ExecStart=/usr/bin/python3 $INSTALL_DIR/scripts/milumo_redirect.py --target-host raspberrypi.local --target-port 8081
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOREDIRECT
+print_success "Hostname redirect service created at $REDIRECT_SERVICE_FILE"
+echo
+
 # Step 9: Enable and start the service
 print_step "Enabling systemd service..."
 sudo systemctl daemon-reload
 sudo systemctl enable milumohomekit
+sudo systemctl enable milumo-redirect
 print_success "Service enabled for auto-start on boot"
 echo
 
 # Step 10: Start the service
 print_step "Starting the service..."
 sudo systemctl start milumohomekit
+sudo systemctl restart milumo-redirect
 sleep 5  # Give it a moment to start
 print_success "Service started"
 echo

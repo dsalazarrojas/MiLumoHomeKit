@@ -144,6 +144,108 @@
       border-color: rgba(234, 179, 8, 0.3);
     }
 
+    .conn-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+      gap: 0.75rem;
+    }
+
+    .conn-card {
+      border: 1px solid var(--card-border);
+      border-radius: 0.75rem;
+      padding: 0.85rem 1rem;
+      background: var(--bg);
+    }
+
+    .conn-card h3 {
+      margin: 0 0 0.35rem;
+      font-size: 0.95rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+
+    .conn-badge {
+      font-size: 0.7rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 0.15rem 0.45rem;
+      border-radius: 999px;
+      background: var(--card-border);
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .conn-badge.ok { background: var(--success-bg); color: var(--success-fg); }
+    .conn-badge.warning,
+    .conn-badge.degraded,
+    .conn-badge.needs_renewal { background: var(--warn-bg); color: var(--warn-fg); }
+    .conn-badge.down,
+    .conn-badge.error,
+    .conn-badge.critical,
+    .conn-badge.unavailable { background: var(--error-bg); color: var(--error-fg); }
+    .conn-badge.disabled { opacity: 0.75; }
+
+    .conn-detail {
+      margin: 0;
+      font-size: 0.85rem;
+      color: var(--muted);
+      line-height: 1.35;
+    }
+
+    .conn-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-top: 0.75rem;
+    }
+
+    .issue-list {
+      margin: 0.5rem 0 0;
+      padding-left: 1.1rem;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+
+    .issue-list li { margin: 0.25rem 0; }
+
+    .guide-box {
+      margin-top: 0.75rem;
+      padding: 0.75rem 0.9rem;
+      border-radius: 0.65rem;
+      border: 1px dashed var(--card-border);
+      font-size: 0.88rem;
+      color: var(--muted);
+    }
+
+    .guide-box ol {
+      margin: 0.4rem 0 0;
+      padding-left: 1.2rem;
+    }
+
+    .guide-box code,
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.82rem;
+      word-break: break-all;
+    }
+
+    textarea.diag-box {
+      width: 100%;
+      min-height: 8rem;
+      margin-top: 0.5rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.75rem;
+      border-radius: 0.5rem;
+      border: 1px solid var(--card-border);
+      background: var(--bg);
+      color: var(--fg);
+      padding: 0.6rem;
+      resize: vertical;
+    }
+
     .card {
       background: var(--card-bg);
       border: 1px solid var(--card-border);
@@ -247,6 +349,11 @@
     .badge.hue-unreachable {
       background: var(--warn-bg);
       color: var(--warn-fg);
+    }
+
+    .badge-tuya {
+      background: rgba(6, 182, 212, 0.15);
+      color: rgba(6, 182, 212, 0.95);
     }
 
     .command-list {
@@ -473,8 +580,13 @@
       </div>
     </div>
     <div class="top-actions">
+      <button id="management-token" class="secondary" type="button">Set Management Token</button>
+      <button id="generate-operator-token" class="secondary" type="button">Generate Operator Token</button>
+      <button id="generate-automation-token" class="secondary" type="button">Generate Automation Token</button>
+      <button id="operator-permissions" class="secondary" type="button">Operator Permissions</button>
       <button id="favorites-filter" class="secondary" type="button" aria-pressed="false">Show Favorites</button>
       <button id="refresh-devices" class="secondary" type="button">Reload Devices</button>
+      <button id="refresh-tuya" class="secondary" type="button">Refresh Tuya Devices</button>
     </div>
   </header>
 
@@ -482,6 +594,73 @@
     <div id="status-banner" class="status-banner info">
       Connecting to MiLumo REST API…
     </div>
+
+    <section class="card" id="connections-card">
+      <div class="card-header">
+        <h2>Connections &amp; Renewals</h2>
+        <div class="card-actions">
+          <span id="connections-overall" class="muted"></span>
+          <button id="refresh-connections" class="secondary" type="button">Refresh Status</button>
+          <button id="run-health-check" class="secondary" type="button">Check + Notify</button>
+          <button id="copy-diagnostics" class="secondary" type="button">Copy Diagnostics</button>
+        </div>
+      </div>
+      <div id="pi-network-box" class="guide-box">
+        <strong>Raspberry Pi address</strong>
+        <p id="pi-lan-ip-line" class="mono" style="margin:0.4rem 0 0.25rem">Detecting LAN IP…</p>
+        <p id="pi-admin-links" class="conn-detail"></p>
+        <p id="pi-network-hint" class="conn-detail"></p>
+        <div class="conn-actions" style="margin-top:0.5rem">
+          <button id="copy-lan-ip" class="secondary" type="button">Copy LAN IP</button>
+          <button id="copy-admin-ip-url" class="secondary" type="button">Copy admin URL (IP)</button>
+        </div>
+      </div>
+      <p class="muted">
+        Live status for Hue, Tuya, Alexa TTS cookie, event gateway, notifications, and Alexa Discover.
+        When TTS needs re-login, start the guided renewal here (same Wi‑Fi as the Pi).
+      </p>
+      <div id="alexa-discovery-box" class="guide-box">
+        <strong>Last Alexa Discover devices</strong>
+        <p id="alexa-discovery-summary" class="conn-detail" style="margin:0.4rem 0 0.25rem">Loading…</p>
+        <p id="alexa-discovery-meta" class="conn-detail mono" style="margin:0 0 0.4rem"></p>
+        <div id="alexa-discovery-endpoints" class="conn-detail" style="margin:0"></div>
+      </div>
+      <div id="recent-notifications-box" class="guide-box">
+        <strong>Recent notifications sent</strong>
+        <p id="recent-notifications-summary" class="conn-detail" style="margin:0.4rem 0 0.25rem">Loading…</p>
+        <div id="recent-notifications-list" class="conn-detail" style="margin:0"></div>
+      </div>
+      <div id="connections-grid" class="conn-grid">
+        <p class="muted">Loading connection status…</p>
+      </div>
+      <div id="connections-issues"></div>
+      <div class="conn-actions">
+        <button id="start-tts-renew" type="button">Start Alexa TTS renewal</button>
+        <button id="test-tts" class="secondary" type="button">Test TTS</button>
+        <button id="list-echo-devices" class="secondary" type="button">List Echo devices</button>
+        <button id="test-ntfy" class="secondary" type="button">Test notification</button>
+      </div>
+      <div id="tts-renew-panel" class="guide-box" hidden>
+        <strong>Alexa TTS renewal</strong>
+        <p id="tts-renew-status" class="conn-detail" style="margin-top:0.4rem"></p>
+        <p id="tts-proxy-line" class="mono" hidden></p>
+        <ol id="tts-renew-steps"></ol>
+      </div>
+      <details style="margin-top:0.75rem">
+        <summary class="muted">Diagnostics JSON (for support / agents)</summary>
+        <textarea id="diagnostics-box" class="diag-box" readonly></textarea>
+      </details>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2>MiLumo Administration Skill</h2>
+      </div>
+      <p class="muted">Download the credential-free skill package. Configure the administrator or operator token only on the person’s own machine.</p>
+      <div class="card-actions">
+        <a class="button" href="/downloads/milumo-admin-skill.zip">Download administration skill</a>
+      </div>
+    </section>
 
     <section class="card">
       <div class="card-header">
@@ -497,6 +676,39 @@
 
     <section class="card">
       <div class="card-header">
+        <h2>Default Browser Channels</h2>
+        <div class="card-actions"><span class="muted">Import tab shortcuts into a TV</span></div>
+      </div>
+      <p class="muted">
+        Default Browser remains the source of the tab shortcuts. Enable its Remote Control service, then import the published channel names and authenticated URLs here into an existing MiLumo TV device.
+        You can paste the connection JSON copied from Default Browser, or fill the URL and token fields separately.
+      </p>
+      <div class="guide-box">
+        <label style="display:block;margin-bottom:0.75rem">Paste connection JSON from Default Browser
+          <textarea id="default-browser-connection" class="diag-box" rows="3" spellcheck="false" placeholder='{"base_url":"http://daniels-mac-studio.local:8090","token":"…"}' style="width:100%;margin-top:0.3rem;min-height:4.5rem"></textarea>
+        </label>
+        <p class="muted" style="margin:0 0 0.75rem">Example: <code>{"base_url":"http://daniels-mac-studio.local:8090","token":"…"}</code> — pasting fills the fields below.</p>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:0.75rem;align-items:end">
+          <label>Default Browser URL
+            <input id="default-browser-url" type="url" placeholder="http://daniels-mac-studio.local:8090" style="width:100%;margin-top:0.3rem">
+          </label>
+          <label>Remote-control token
+            <input id="default-browser-token" type="password" placeholder="Paste token from Default Browser" style="width:100%;margin-top:0.3rem">
+          </label>
+          <label>MiLumo TV device
+            <select id="default-browser-device" style="width:100%;margin-top:0.3rem"></select>
+          </label>
+        </div>
+        <div class="card-actions" style="margin-top:0.8rem">
+          <button id="apply-default-browser-connection" type="button" class="secondary">Apply Paste</button>
+          <button id="import-default-browser" type="button">Import Channels</button>
+        </div>
+        <p id="default-browser-import-status" class="conn-detail" style="margin-bottom:0"></p>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
         <h2>Hue Lights</h2>
         <div class="card-actions">
           <span id="hue-count" class="muted"></span>
@@ -505,6 +717,31 @@
       <div id="hue-list" class="device-grid">
         <p class="muted">Loading Hue lights…</p>
       </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2>Tuya Inventory</h2>
+        <div class="card-actions"><span id="tuya-count" class="muted"></span></div>
+      </div>
+      <p class="muted">Refreshes Tuya discovery only. A new Siri accessory still needs a MiLumo name and channel or IR mapping.</p>
+      <div id="tuya-list" class="device-grid"><p class="muted">No Tuya inventory loaded.</p></div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2>Tuya Automations</h2>
+        <div class="card-actions">
+          <button id="reload-automations" class="secondary" type="button">Reload</button>
+          <button id="save-automations" type="button">Save automations</button>
+        </div>
+      </div>
+      <p class="muted">
+        Edit the JSON rules below. Changes are saved and reloaded immediately; no service restart is required.
+        Enabled rules trigger when the configured Tuya datapoint changes to the specified value.
+      </p>
+      <textarea id="automation-config" class="diag-box" rows="18" spellcheck="false" style="width:100%;min-height:18rem"></textarea>
+      <p id="automation-status" class="conn-detail" style="margin:0.5rem 0 0">Loading automation configuration…</p>
     </section>
 
     <section class="card">
@@ -540,6 +777,13 @@
     const hueListEl = document.getElementById('hue-list');
     const hueCountEl = document.getElementById('hue-count');
     const refreshDevicesBtn = document.getElementById('refresh-devices');
+    const refreshTuyaBtn = document.getElementById('refresh-tuya');
+    const tuyaListEl = document.getElementById('tuya-list');
+    const tuyaCountEl = document.getElementById('tuya-count');
+    const automationConfigEl = document.getElementById('automation-config');
+    const automationStatusEl = document.getElementById('automation-status');
+    const reloadAutomationsBtn = document.getElementById('reload-automations');
+    const saveAutomationsBtn = document.getElementById('save-automations');
     const favoritesFilterBtn = document.getElementById('favorites-filter');
     const refreshMediaBtn = document.getElementById('refresh-media');
     const mp3ListEl = document.getElementById('mp3-list');
@@ -549,13 +793,100 @@
     const toastEl = document.getElementById('toast');
     const connectionDot = document.getElementById('connection-dot');
     const connectionLabel = document.getElementById('connection-label');
+    const connectionsGrid = document.getElementById('connections-grid');
+    const connectionsOverall = document.getElementById('connections-overall');
+    const connectionsIssues = document.getElementById('connections-issues');
+    const alexaDiscoverySummary = document.getElementById('alexa-discovery-summary');
+    const alexaDiscoveryMeta = document.getElementById('alexa-discovery-meta');
+    const alexaDiscoveryEndpoints = document.getElementById('alexa-discovery-endpoints');
+    const recentNotificationsSummary = document.getElementById('recent-notifications-summary');
+    const recentNotificationsList = document.getElementById('recent-notifications-list');
+    const refreshConnectionsBtn = document.getElementById('refresh-connections');
+    const runHealthCheckBtn = document.getElementById('run-health-check');
+    const copyDiagnosticsBtn = document.getElementById('copy-diagnostics');
+    const startTtsRenewBtn = document.getElementById('start-tts-renew');
+    const testTtsBtn = document.getElementById('test-tts');
+    const listEchoDevicesBtn = document.getElementById('list-echo-devices');
+    const testNtfyBtn = document.getElementById('test-ntfy');
+    const ttsRenewPanel = document.getElementById('tts-renew-panel');
+    const ttsRenewStatus = document.getElementById('tts-renew-status');
+    const ttsProxyLine = document.getElementById('tts-proxy-line');
+    const ttsRenewSteps = document.getElementById('tts-renew-steps');
+    const diagnosticsBox = document.getElementById('diagnostics-box');
+    const piLanIpLine = document.getElementById('pi-lan-ip-line');
+    const piAdminLinks = document.getElementById('pi-admin-links');
+    const piNetworkHint = document.getElementById('pi-network-hint');
+    const copyLanIpBtn = document.getElementById('copy-lan-ip');
+    const copyAdminIpUrlBtn = document.getElementById('copy-admin-ip-url');
 
     let toastTimeout = null;
+    let ttsAuthPollTimer = null;
+    let lastConnectionsSnapshot = null;
+    let lastNetworkInfo = null;
     const FAVORITES_STORAGE_KEY = 'milumo-device-favorites';
     let favoritesStorageAvailable = true;
     let favoriteDevices = loadFavoriteDevices();
     let showFavoritesOnly = false;
     let cachedAlexaDevices = [];
+    const defaultBrowserConnectionInput = document.getElementById('default-browser-connection');
+    const defaultBrowserUrlInput = document.getElementById('default-browser-url');
+    const defaultBrowserTokenInput = document.getElementById('default-browser-token');
+    const defaultBrowserDeviceSelect = document.getElementById('default-browser-device');
+    const applyDefaultBrowserConnectionBtn = document.getElementById('apply-default-browser-connection');
+    const importDefaultBrowserBtn = document.getElementById('import-default-browser');
+    const defaultBrowserImportStatus = document.getElementById('default-browser-import-status');
+
+    /**
+     * Parse a Default Browser connection blob and fill URL + token fields.
+     * Accepts {"base_url","token"} (and camelCase baseUrl / api_token variants).
+     * Returns {ok, baseUrl, token, error}.
+     */
+    function parseDefaultBrowserConnection(raw) {
+      const text = String(raw || '').trim();
+      if (!text) {
+        return { ok: false, error: 'Paste the connection JSON from Default Browser first.' };
+      }
+      let data;
+      try {
+        data = JSON.parse(text);
+      } catch (error) {
+        return { ok: false, error: 'Connection paste is not valid JSON.' };
+      }
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        return { ok: false, error: 'Connection paste must be a JSON object.' };
+      }
+      const baseUrl = String(
+        data.base_url || data.baseUrl || data.url || data.host || ''
+      ).trim().replace(/\/$/, '');
+      const token = String(
+        data.token || data.api_token || data.apiToken || data.remote_token || data.remoteToken || ''
+      ).trim();
+      if (!baseUrl) {
+        return { ok: false, error: 'Connection JSON is missing base_url.' };
+      }
+      if (!token) {
+        return { ok: false, error: 'Connection JSON is missing token.' };
+      }
+      return { ok: true, baseUrl, token };
+    }
+
+    function applyDefaultBrowserConnectionFromPaste({ silent = false } = {}) {
+      const parsed = parseDefaultBrowserConnection(defaultBrowserConnectionInput.value);
+      if (!parsed.ok) {
+        if (!silent) {
+          defaultBrowserImportStatus.textContent = parsed.error;
+          showToast(parsed.error, 'info');
+        }
+        return parsed;
+      }
+      defaultBrowserUrlInput.value = parsed.baseUrl;
+      defaultBrowserTokenInput.value = parsed.token;
+      if (!silent) {
+        defaultBrowserImportStatus.textContent = 'Filled URL and token from pasted connection JSON.';
+        showToast('URL and token filled from connection paste.', 'success');
+      }
+      return parsed;
+    }
 
     function setStatus(message, tone = 'info') {
       statusBanner.textContent = message;
@@ -716,7 +1047,12 @@
     }
 
     async function fetchJson(url, options = {}) {
-      const response = await fetch(url, options);
+      const requestOptions = { ...options, headers: { ...(options.headers || {}) } };
+      const token = localStorage.getItem('milumoManagementToken') || '';
+      if (token) {
+        requestOptions.headers.Authorization = 'Bearer ' + token;
+      }
+      const response = await fetch(url, requestOptions);
       const contentType = response.headers.get('content-type') || '';
       let data = null;
 
@@ -727,6 +1063,13 @@
       }
 
       if (!response.ok) {
+        if (response.status === 401 && !options._retriedWithToken) {
+          const entered = window.prompt('Enter the MiLumo management token:');
+          if (entered && entered.trim()) {
+            localStorage.setItem('milumoManagementToken', entered.trim());
+            return fetchJson(url, { ...options, _retriedWithToken: true });
+          }
+        }
         const errorMessage = data && data.error ? data.error : 'Request failed with status ' + response.status;
         const error = new Error(errorMessage);
         error.status = response.status;
@@ -744,9 +1087,54 @@
       return data;
     }
 
+    document.getElementById('management-token').addEventListener('click', () => {
+      const current = localStorage.getItem('milumoManagementToken') || '';
+      const entered = window.prompt('Enter the MiLumo management token (leave blank to clear):', current);
+      if (entered === null) return;
+      if (entered.trim()) localStorage.setItem('milumoManagementToken', entered.trim());
+      else localStorage.removeItem('milumoManagementToken');
+      showToast('Management token updated. Reloading…', 'success');
+      loadAllDevices();
+    });
+
+    document.getElementById('generate-operator-token').addEventListener('click', async () => {
+      try {
+        const result = await fetchJson('/management/tokens/operator', { method: 'POST' });
+        window.alert('Operator token (save it now):\n\n' + result.token + '\n\nGive the other person the downloaded skill and this token.');
+      } catch (error) {
+        showToast('Could not generate operator token: ' + error.message, 'error');
+      }
+    });
+
+    document.getElementById('generate-automation-token').addEventListener('click', async () => {
+      try {
+        const result = await fetchJson('/management/tokens/automation', { method: 'POST' });
+        window.alert('Automation token (save it now):\n\n' + result.token + '\n\nUse it only from scripts calling /notify or /alexa/say.');
+      } catch (error) {
+        showToast('Could not generate automation token: ' + error.message, 'error');
+      }
+    });
+
+    document.getElementById('operator-permissions').addEventListener('click', async () => {
+      const value = window.prompt('Operator permissions, comma-separated: read,control,admin', 'read,control');
+      if (value === null) return;
+      const permissions = value.split(',').map(item => item.trim().toLowerCase()).filter(Boolean);
+      try {
+        await fetchJson('/management/operator-permissions', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ permissions })
+        });
+        showToast('Operator permissions updated', 'success');
+      } catch (error) {
+        showToast('Could not update operator permissions: ' + error.message, 'error');
+      }
+    });
+
     function renderAlexaDevices(devices = [], options = {}) {
       if (!options.error) {
         cachedAlexaDevices = Array.isArray(devices) ? [...devices] : [];
+        updateDefaultBrowserDeviceOptions(cachedAlexaDevices);
       }
 
       deviceListEl.innerHTML = '';
@@ -827,6 +1215,15 @@
         typeBadge.textContent = typeLabel;
         meta.appendChild(nameSpan);
         meta.appendChild(typeBadge);
+
+        const isTuya = device.tuya_device_id || device.tuya_ir_remote_id;
+        if (isTuya) {
+          const tuyaBadge = document.createElement('span');
+          tuyaBadge.className = 'badge badge-tuya';
+          tuyaBadge.textContent = 'Tuya';
+          meta.appendChild(tuyaBadge);
+        }
+
         header.appendChild(meta);
 
         const favoriteBtn = document.createElement('button');
@@ -885,12 +1282,25 @@
         }
 
         if (!commandNames.length) {
-          const noCommands = document.createElement('p');
-          noCommands.className = 'muted';
-          noCommands.textContent = isGroup
-            ? 'This group has no commands available.'
-            : 'This device has no commands.';
-          commandContainer.appendChild(noCommands);
+          if (isTuya) {
+            for (const cmd of ['on', 'off']) {
+              const row = document.createElement('div');
+              row.className = 'command-row';
+              const button = document.createElement('button');
+              button.type = 'button';
+              button.textContent = cmd;
+              button.addEventListener('click', () => sendCommand(device.name, cmd, button));
+              row.prepend(button);
+              commandContainer.appendChild(row);
+            }
+          } else {
+            const noCommands = document.createElement('p');
+            noCommands.className = 'muted';
+            noCommands.textContent = isGroup
+              ? 'This group has no commands available.'
+              : 'This device has no commands.';
+            commandContainer.appendChild(noCommands);
+          }
         } else {
           commandNames.sort((a, b) => a.localeCompare(b));
           for (const commandName of commandNames) {
@@ -921,7 +1331,47 @@
         }
 
         card.appendChild(commandContainer);
+        const channels = device.channels && typeof device.channels === 'object' ? device.channels : {};
+        const channelKeys = Object.keys(channels).sort((a, b) => Number(a) - Number(b));
+        if (channelKeys.length) {
+          const channelLine = document.createElement('p');
+          channelLine.className = 'command-detail';
+          channelLine.textContent = 'Channels: ' + channelKeys.map((key) => {
+            const channel = channels[key] || {};
+            return key + ' ' + (channel.name || channel.url || 'unnamed');
+          }).join(' · ');
+          card.appendChild(channelLine);
+        }
         deviceListEl.appendChild(card);
+      }
+    }
+
+    function updateDefaultBrowserDeviceOptions(devices = []) {
+      if (!defaultBrowserDeviceSelect) return;
+      const current = defaultBrowserDeviceSelect.value;
+      defaultBrowserDeviceSelect.innerHTML = '';
+      const tvs = devices
+        .filter(device => String(device.type || '').toLowerCase() === 'tv')
+        .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+      if (!tvs.length) {
+        const empty = document.createElement('option');
+        empty.value = '';
+        empty.textContent = 'No TV devices configured';
+        defaultBrowserDeviceSelect.appendChild(empty);
+        defaultBrowserDeviceSelect.disabled = true;
+        importDefaultBrowserBtn.disabled = true;
+        return;
+      }
+      defaultBrowserDeviceSelect.disabled = false;
+      importDefaultBrowserBtn.disabled = false;
+      for (const device of tvs) {
+        const option = document.createElement('option');
+        option.value = device.name || '';
+        option.textContent = device.name || 'Unnamed TV';
+        defaultBrowserDeviceSelect.appendChild(option);
+      }
+      if (tvs.some(device => device.name === current)) {
+        defaultBrowserDeviceSelect.value = current;
       }
     }
 
@@ -1156,6 +1606,98 @@
       }
     }
 
+    function renderTuyaDevices(devices = [], options = {}) {
+      tuyaListEl.innerHTML = '';
+      if (options.error) {
+        tuyaCountEl.textContent = 'Unavailable';
+        const error = document.createElement('p');
+        error.className = 'muted';
+        error.textContent = options.error;
+        tuyaListEl.appendChild(error);
+        return;
+      }
+      tuyaCountEl.textContent = devices.length + (devices.length === 1 ? ' device' : ' devices');
+      if (!devices.length) {
+        const empty = document.createElement('p');
+        empty.className = 'muted';
+        empty.textContent = 'No Tuya inventory loaded.';
+        tuyaListEl.appendChild(empty);
+        return;
+      }
+      for (const device of devices) {
+        const card = document.createElement('article');
+        card.className = 'device-card';
+        const heading = document.createElement('h3');
+        heading.textContent = device.name || 'Unnamed Tuya device';
+        card.appendChild(heading);
+        const meta = document.createElement('p');
+        meta.className = 'device-meta';
+        meta.textContent = (device.category || 'unknown') + ' • ' + (device.online === false ? 'offline' : 'online');
+        card.appendChild(meta);
+        const id = document.createElement('p');
+        id.className = 'muted';
+        id.textContent = 'ID: ' + (device.id || 'unknown') + (device.configured_in_milumo ? ' • configured in MiLumo' : ' • not configured');
+        card.appendChild(id);
+        tuyaListEl.appendChild(card);
+      }
+    }
+
+    async function refreshTuyaDevices() {
+      refreshTuyaBtn.disabled = true;
+      refreshTuyaBtn.textContent = 'Refreshing Tuya…';
+      try {
+        const data = await fetchJson('/tuya/refresh', { method: 'POST' });
+        renderTuyaDevices(Array.isArray(data.devices) ? data.devices : []);
+        showToast('Tuya inventory refreshed. Review new devices before adding them to Siri.', 'success');
+      } catch (error) {
+        renderTuyaDevices([], { error: error.message });
+        showToast('Could not refresh Tuya devices: ' + error.message, 'error');
+      } finally {
+        refreshTuyaBtn.disabled = false;
+        refreshTuyaBtn.textContent = 'Refresh Tuya Devices';
+      }
+    }
+
+    async function loadAutomations() {
+      try {
+        const data = await fetchJson('/automations');
+        automationConfigEl.value = JSON.stringify(data.config || {}, null, 2);
+        const monitor = data.monitor || {};
+        automationStatusEl.textContent = (monitor.running ? 'Monitor running' : 'Monitor idle')
+          + ' • ' + (monitor.rules_loaded || 0) + ' enabled rule(s)';
+      } catch (error) {
+        automationStatusEl.textContent = 'Could not load automations: ' + error.message;
+        showToast('Could not load automations: ' + error.message, 'error');
+      }
+    }
+
+    async function saveAutomations() {
+      let config;
+      try {
+        config = JSON.parse(automationConfigEl.value);
+      } catch (error) {
+        automationStatusEl.textContent = 'Invalid JSON: ' + error.message;
+        showToast('Automation JSON is invalid', 'error');
+        return;
+      }
+      saveAutomationsBtn.disabled = true;
+      try {
+        const data = await fetchJson('/automations', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(config)
+        });
+        automationConfigEl.value = JSON.stringify(data.config || config, null, 2);
+        automationStatusEl.textContent = data.message || 'Automation configuration saved';
+        showToast('Automations saved and reloaded', 'success');
+      } catch (error) {
+        automationStatusEl.textContent = 'Could not save automations: ' + error.message;
+        showToast('Could not save automations: ' + error.message, 'error');
+      } finally {
+        saveAutomationsBtn.disabled = false;
+      }
+    }
+
     async function loadAllDevices() {
       setStatus('Loading devices…', 'info');
       updateConnection('connecting');
@@ -1264,19 +1806,543 @@
       loadAllDevices();
     });
 
+    refreshTuyaBtn.addEventListener('click', refreshTuyaDevices);
+    if (reloadAutomationsBtn) reloadAutomationsBtn.addEventListener('click', loadAutomations);
+    if (saveAutomationsBtn) saveAutomationsBtn.addEventListener('click', saveAutomations);
+
+    if (applyDefaultBrowserConnectionBtn) {
+      applyDefaultBrowserConnectionBtn.addEventListener('click', () => {
+        applyDefaultBrowserConnectionFromPaste();
+      });
+    }
+
+    if (defaultBrowserConnectionInput) {
+      defaultBrowserConnectionInput.addEventListener('paste', () => {
+        // Let the paste land in the textarea, then parse and fill the fields.
+        setTimeout(() => applyDefaultBrowserConnectionFromPaste({ silent: false }), 0);
+      });
+    }
+
+    importDefaultBrowserBtn.addEventListener('click', async () => {
+      // Prefer explicit URL/token fields; if either is empty, try the paste JSON.
+      let baseUrl = defaultBrowserUrlInput.value.trim().replace(/\/$/, '');
+      let token = defaultBrowserTokenInput.value.trim();
+      if ((!baseUrl || !token) && defaultBrowserConnectionInput && defaultBrowserConnectionInput.value.trim()) {
+        const parsed = applyDefaultBrowserConnectionFromPaste({ silent: true });
+        if (!parsed.ok) {
+          defaultBrowserImportStatus.textContent = parsed.error;
+          showToast(parsed.error, 'info');
+          return;
+        }
+        baseUrl = parsed.baseUrl;
+        token = parsed.token;
+      } else if (defaultBrowserConnectionInput && defaultBrowserConnectionInput.value.trim() && baseUrl && token) {
+        // Fields already filled; keep using them (user may have edited after paste).
+      }
+
+      const deviceName = defaultBrowserDeviceSelect.value;
+      if (!baseUrl || !token || !deviceName) {
+        showToast('Enter the Default Browser URL and token (or paste connection JSON), and select a TV device.', 'info');
+        return;
+      }
+      importDefaultBrowserBtn.disabled = true;
+      if (applyDefaultBrowserConnectionBtn) applyDefaultBrowserConnectionBtn.disabled = true;
+      defaultBrowserImportStatus.textContent = 'Reading Default Browser channels…';
+      try {
+        const result = await fetchJson('/integrations/default-browser/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ base_url: baseUrl, token, device_name: deviceName })
+        });
+        defaultBrowserImportStatus.textContent = result.message || 'Channels imported.';
+        showToast(result.message || 'Default Browser channels imported.', 'success');
+        await loadAllDevices();
+      } catch (error) {
+        defaultBrowserImportStatus.textContent = 'Import failed: ' + error.message;
+        showToast('Default Browser import failed: ' + error.message, 'error');
+      } finally {
+        importDefaultBrowserBtn.disabled = false;
+        if (applyDefaultBrowserConnectionBtn) applyDefaultBrowserConnectionBtn.disabled = false;
+        updateDefaultBrowserDeviceOptions(cachedAlexaDevices);
+      }
+    });
+
     refreshMediaBtn.addEventListener('click', () => {
       loadMp3List();
     });
 
+    function badgeClass(state) {
+      const s = String(state || 'unknown').toLowerCase();
+      if (s === 'ok') return 'ok';
+      if (s === 'warning' || s === 'degraded' || s === 'needs_renewal') return s === 'needs_renewal' ? 'needs_renewal' : 'warning';
+      if (s === 'down' || s === 'error' || s === 'critical' || s === 'unavailable') return s;
+      if (s === 'disabled') return 'disabled';
+      return '';
+    }
+
+    function renderNetworkInfo(network) {
+      lastNetworkInfo = network || null;
+      const lanIp = (network && network.lan_ip) || null;
+      const adminIp = (network && network.admin_url_ip) || (lanIp ? ('http://' + lanIp + ':8081/') : null);
+      const adminLocal = (network && network.admin_url_local) || 'http://raspberrypi.local:8081/';
+      const proxyUrl = (network && network.tts_proxy_url) || (lanIp ? ('http://' + lanIp + ':3001/') : null);
+
+      if (piLanIpLine) {
+        piLanIpLine.textContent = lanIp
+          ? ('LAN IP: ' + lanIp)
+          : 'LAN IP: (not detected — try opening admin via the Pi IP)';
+      }
+      if (piAdminLinks) {
+        const parts = [];
+        if (adminIp) {
+          parts.push('Admin (preferred): <a href="' + adminIp + '">' + adminIp + '</a>');
+        }
+        parts.push('Admin (.local): <a href="' + adminLocal + '">' + adminLocal + '</a>');
+        if (proxyUrl) {
+          parts.push('TTS renew proxy (when active): <span class="mono">' + proxyUrl + '</span>');
+        }
+        piAdminLinks.innerHTML = parts.join('<br>');
+      }
+      if (piNetworkHint) {
+        piNetworkHint.textContent = (network && network.hint)
+          || 'If raspberrypi.local fails on iPhone/Mac, use the LAN IP URL.';
+      }
+      if (copyLanIpBtn) copyLanIpBtn.disabled = !lanIp;
+      if (copyAdminIpUrlBtn) copyAdminIpUrlBtn.disabled = !adminIp;
+    }
+
+    async function copyText(value, okMessage) {
+      if (!value) {
+        showToast('Nothing to copy yet', 'info');
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(value);
+        showToast(okMessage || 'Copied', 'success');
+      } catch (error) {
+        window.prompt('Copy this value:', value);
+      }
+    }
+
+    function formatDiscoveryWhen(iso) {
+      if (!iso) return 'never';
+      try {
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return String(iso);
+        const agoMs = Date.now() - d.getTime();
+        const agoMin = Math.round(agoMs / 60000);
+        let ago;
+        if (agoMin < 1) ago = 'just now';
+        else if (agoMin < 60) ago = agoMin + ' min ago';
+        else if (agoMin < 1440) ago = Math.round(agoMin / 60) + ' h ago';
+        else ago = Math.round(agoMin / 1440) + ' d ago';
+        return d.toLocaleString() + ' (' + ago + ')';
+      } catch (e) {
+        return String(iso);
+      }
+    }
+
+    function renderAlexaDiscovery(snap) {
+      const discovery = (snap && snap.alexa_discovery)
+        || (snap && snap.services && snap.services.alexa_discovery && snap.services.alexa_discovery.status)
+        || {};
+      if (!alexaDiscoverySummary) return;
+
+      const lastAt = discovery.last_at || null;
+      if (!lastAt) {
+        alexaDiscoverySummary.textContent = discovery.message
+          || 'No Alexa Discover request has reached this bridge yet.';
+        if (alexaDiscoveryMeta) {
+          alexaDiscoveryMeta.textContent = discovery.current_endpoint_count != null
+            ? ('Would advertise ' + discovery.current_endpoint_count + ' endpoint(s) if Discover ran now.')
+            : '';
+        }
+        if (alexaDiscoveryEndpoints) alexaDiscoveryEndpoints.textContent = '';
+        return;
+      }
+
+      alexaDiscoverySummary.textContent = 'Last Discover: ' + formatDiscoveryWhen(lastAt)
+        + ' · returned ' + (discovery.endpoint_count || 0) + ' endpoint(s)'
+        + ' (TV ' + (discovery.tv_count || 0)
+        + ', SWITCH ' + (discovery.switch_count || 0)
+        + ', LIGHT ' + (discovery.light_count || 0) + ')';
+
+      if (alexaDiscoveryMeta) {
+        const parts = [];
+        if (discovery.current_endpoint_count != null) {
+          parts.push('Would advertise now: ' + discovery.current_endpoint_count);
+        }
+        if (discovery.message) parts.push(discovery.message);
+        alexaDiscoveryMeta.textContent = parts.join(' · ');
+      }
+
+      if (alexaDiscoveryEndpoints) {
+        const endpoints = Array.isArray(discovery.endpoints) ? discovery.endpoints : [];
+        if (!endpoints.length) {
+          alexaDiscoveryEndpoints.textContent = '';
+        } else {
+          const lines = endpoints.map((ep) => {
+            const cats = Array.isArray(ep.displayCategories) ? ep.displayCategories.join('/') : '?';
+            const caps = Array.isArray(ep.capabilities)
+              ? ep.capabilities.filter((c) => c && c !== 'Alexa' && c !== 'Alexa.EndpointHealth').join(', ')
+              : '';
+            return (ep.friendlyName || '?') + ' [' + cats + ']' + (caps ? ' — ' + caps : '');
+          });
+          alexaDiscoveryEndpoints.innerHTML = '<ul class="issue-list" style="margin-top:0.35rem">'
+            + lines.map((line) => '<li>' + line.replace(/</g, '&lt;') + '</li>').join('')
+            + '</ul>';
+        }
+      }
+    }
+
+    function escapeHtml(value) {
+      return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function notificationEventLabel(event) {
+      if (event === 'notification_sent') return 'sent';
+      if (event === 'notification_failed') return 'failed';
+      if (event === 'notification_skipped') return 'skipped';
+      return event || 'unknown';
+    }
+
+    function renderRecentNotifications(snap) {
+      if (!recentNotificationsSummary || !recentNotificationsList) return;
+      let items = Array.isArray(snap && snap.recent_notifications) ? snap.recent_notifications : null;
+      if (!items) {
+        const svc = snap && snap.services && snap.services.notifications;
+        items = svc && Array.isArray(svc.recent) ? svc.recent : [];
+      }
+      if (!items.length) {
+        recentNotificationsSummary.textContent = 'No notifications recorded yet on this bridge.';
+        recentNotificationsList.textContent = '';
+        return;
+      }
+      const sent = items.filter((n) => n.event === 'notification_sent').length;
+      const failed = items.filter((n) => n.event === 'notification_failed').length;
+      recentNotificationsSummary.textContent = items.length + ' recent · '
+        + sent + ' sent · ' + failed + ' failed (newest first)';
+      const lines = items.slice(0, 25).map((n) => {
+        const when = formatDiscoveryWhen(n.timestamp);
+        const label = notificationEventLabel(n.event);
+        const title = n.title || '(no title)';
+        const message = n.message || '';
+        const source = n.source ? (' · ' + n.source) : '';
+        const err = n.error ? (' · error: ' + n.error) : '';
+        const body = message && message !== title ? (' — ' + message) : '';
+        return '<li><strong>[' + escapeHtml(label) + ']</strong> '
+          + escapeHtml(when) + ' · <em>' + escapeHtml(title) + '</em>'
+          + escapeHtml(body) + escapeHtml(source) + escapeHtml(err) + '</li>';
+      });
+      recentNotificationsList.innerHTML = '<ul class="issue-list" style="margin-top:0.35rem">'
+        + lines.join('') + '</ul>';
+    }
+
+    function renderConnections(snap) {
+      lastConnectionsSnapshot = snap;
+      renderNetworkInfo(snap && snap.network);
+      renderAlexaDiscovery(snap);
+      renderRecentNotifications(snap);
+      const services = (snap && snap.services) || {};
+      const overall = (snap && snap.overall) || 'unknown';
+      const summary = (snap && snap.summary) || {};
+      const lanIp = snap && snap.network && snap.network.lan_ip;
+      connectionsOverall.textContent = overall.toUpperCase()
+        + (lanIp ? (' · Pi ' + lanIp) : '')
+        + (summary.critical != null ? ` · ${summary.critical} critical · ${summary.warnings || 0} warnings` : '');
+
+      connectionsGrid.innerHTML = '';
+      const order = ['alexa_discovery', 'hue', 'tuya', 'alexa_tts', 'alexa_event_gateway', 'notifications', 'milumo_devices'];
+      const keys = order.filter((k) => services[k]).concat(Object.keys(services).filter((k) => !order.includes(k)));
+      if (!keys.length) {
+        connectionsGrid.innerHTML = '<p class="muted">No connection data.</p>';
+      }
+      for (const key of keys) {
+        const svc = services[key] || {};
+        const card = document.createElement('article');
+        card.className = 'conn-card';
+        const h = document.createElement('h3');
+        const title = document.createElement('span');
+        title.textContent = svc.name || key;
+        const badge = document.createElement('span');
+        badge.className = 'conn-badge ' + badgeClass(svc.state);
+        badge.textContent = String(svc.state || 'unknown').replace(/_/g, ' ');
+        h.appendChild(title);
+        h.appendChild(badge);
+        card.appendChild(h);
+        const detail = document.createElement('p');
+        detail.className = 'conn-detail';
+        detail.textContent = svc.detail || '';
+        card.appendChild(detail);
+        if (svc.status && svc.status.cookie_age_days != null) {
+          const age = document.createElement('p');
+          age.className = 'conn-detail';
+          age.textContent = 'Cookie age: ' + svc.status.cookie_age_days + ' days'
+            + (svc.status.last_error ? ' · last error: ' + svc.status.last_error : '');
+          card.appendChild(age);
+        }
+        if (svc.reconnect && svc.reconnect.running != null) {
+          const rec = document.createElement('p');
+          rec.className = 'conn-detail';
+          rec.textContent = 'Reconnect: ' + (svc.reconnect.running ? 'running' : 'stopped')
+            + ' · ticks ' + (svc.reconnect.ticks || 0)
+            + ' · recoveries ' + (svc.reconnect.recoveries || 0);
+          card.appendChild(rec);
+        }
+        connectionsGrid.appendChild(card);
+      }
+
+      connectionsIssues.innerHTML = '';
+      const issues = Array.isArray(snap.issues) ? snap.issues : [];
+      if (issues.length) {
+        const list = document.createElement('ul');
+        list.className = 'issue-list';
+        for (const issue of issues) {
+          const li = document.createElement('li');
+          li.textContent = '[' + (issue.severity || 'info') + '] '
+            + (issue.title || issue.id || 'issue')
+            + ' — ' + (issue.detail || '')
+            + (issue.action ? ' → ' + issue.action : '');
+          list.appendChild(li);
+        }
+        connectionsIssues.appendChild(list);
+      }
+
+      try {
+        diagnosticsBox.value = JSON.stringify(snap, null, 2);
+      } catch (e) {
+        diagnosticsBox.value = String(snap);
+      }
+
+      // Surface overall in banner if degraded
+      if (overall === 'critical') {
+        setStatus('Attention needed: ' + issues.map((i) => i.title).filter(Boolean).join(' · '), 'error');
+      } else if (overall === 'warning') {
+        setStatus('Some connections need attention', 'warning');
+      }
+    }
+
+    async function loadConnections() {
+      try {
+        const snap = await fetchJson('/connections');
+        renderConnections(snap);
+        return snap;
+      } catch (error) {
+        connectionsGrid.innerHTML = '<p class="muted">Failed to load connections: ' + error.message + '</p>';
+        connectionsOverall.textContent = 'error';
+        throw error;
+      }
+    }
+
+    async function runHealthCheck() {
+      runHealthCheckBtn.disabled = true;
+      try {
+        const snap = await fetchJson('/connections/check', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        renderConnections(snap);
+        showToast('Health check finished' + (snap.notified ? ' (notifications evaluated)' : ''), 'success');
+      } catch (error) {
+        showToast('Health check failed: ' + error.message, 'error');
+      } finally {
+        runHealthCheckBtn.disabled = false;
+      }
+    }
+
+    async function copyDiagnostics() {
+      const text = diagnosticsBox.value || JSON.stringify(lastConnectionsSnapshot || {}, null, 2);
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast('Diagnostics copied — paste into chat for support', 'success');
+      } catch (error) {
+        diagnosticsBox.select();
+        showToast('Select+copy the diagnostics box manually', 'info');
+      }
+    }
+
+    function setTtsRenewUi(job) {
+      ttsRenewPanel.hidden = false;
+      const state = (job && job.state) || 'idle';
+      ttsRenewStatus.textContent = 'Auth job: ' + state
+        + (job && job.error ? ' — ' + job.error : '')
+        + (job && job.success ? ' — cookie saved' : '');
+      if (job && job.proxy_url) {
+        ttsProxyLine.hidden = false;
+        ttsProxyLine.innerHTML = 'Open: <a href="' + job.proxy_url + '" target="_blank" rel="noopener">' + job.proxy_url + '</a>';
+      } else {
+        ttsProxyLine.hidden = true;
+      }
+      ttsRenewSteps.innerHTML = '';
+      const steps = (job && job.guide) || (lastConnectionsSnapshot && lastConnectionsSnapshot.renewal_guide && lastConnectionsSnapshot.renewal_guide.alexa_tts) || [];
+      for (const step of steps) {
+        const li = document.createElement('li');
+        li.textContent = step;
+        ttsRenewSteps.appendChild(li);
+      }
+    }
+
+    function stopTtsAuthPoll() {
+      if (ttsAuthPollTimer) {
+        clearInterval(ttsAuthPollTimer);
+        ttsAuthPollTimer = null;
+      }
+    }
+
+    async function pollTtsAuthStatus() {
+      try {
+        const data = await fetchJson('/alexa/say/auth/status');
+        const job = data.job || {};
+        setTtsRenewUi(job);
+        if (job.state === 'success') {
+          stopTtsAuthPoll();
+          showToast('Alexa TTS cookie renewed', 'success');
+          await loadConnections();
+        } else if (job.state === 'failed') {
+          stopTtsAuthPoll();
+          showToast('TTS renewal failed: ' + (job.error || 'unknown'), 'error');
+          await loadConnections();
+        }
+      } catch (error) {
+        console.error('auth status poll failed', error);
+      }
+    }
+
+    async function startTtsRenewal() {
+      startTtsRenewBtn.disabled = true;
+      startTtsRenewBtn.textContent = 'Starting…';
+      ttsRenewPanel.hidden = false;
+      ttsRenewStatus.textContent = 'Starting Amazon login proxy…';
+      try {
+        // Prefer known Pi LAN IP from connections snapshot, else page hostname if it is an IP.
+        const pageHost = window.location.hostname;
+        const preferIp = (lastNetworkInfo && lastNetworkInfo.lan_ip)
+          || (/^\d+\.\d+\.\d+\.\d+$/.test(pageHost) ? pageHost : undefined);
+        const data = await fetchJson('/alexa/say/auth', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            proxy: true,
+            async: true,
+            timeout: 300,
+            proxy_ip: preferIp
+          })
+        });
+        const job = data.job || {};
+        setTtsRenewUi(job);
+        showToast(data.message || 'Renewal started — open the proxy URL', 'info');
+        stopTtsAuthPoll();
+        ttsAuthPollTimer = setInterval(pollTtsAuthStatus, 4000);
+        pollTtsAuthStatus();
+      } catch (error) {
+        showToast('Could not start TTS renewal: ' + error.message, 'error');
+        ttsRenewStatus.textContent = error.message;
+      } finally {
+        startTtsRenewBtn.disabled = false;
+        startTtsRenewBtn.textContent = 'Start Alexa TTS renewal';
+      }
+    }
+
+    async function testTts() {
+      testTtsBtn.disabled = true;
+      try {
+        const data = await fetchJson('/alexa/say', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: 'Prueba de MiLumo TTS' })
+        });
+        if (data.success) {
+          showToast('TTS sent — listen to your Echo', 'success');
+        } else {
+          showToast('TTS failed: ' + (data.message || data.error || 'unknown'), 'error');
+        }
+        await loadConnections();
+      } catch (error) {
+        showToast('TTS failed: ' + error.message, 'error');
+        await loadConnections();
+      } finally {
+        testTtsBtn.disabled = false;
+      }
+    }
+
+    async function listEchoDevices() {
+      listEchoDevicesBtn.disabled = true;
+      try {
+        const data = await fetchJson('/alexa/say/devices');
+        if (data.success && Array.isArray(data.devices)) {
+          const names = data.devices.join(', ') || '(none)';
+          showToast('Echo devices: ' + names, 'success');
+          window.alert('Echo devices from Amazon cookie:\n\n' + (data.devices.join('\n') || '(none)')
+            + '\n\nDefault: ' + (data.default_device || '(unset)'));
+        } else {
+          showToast('Could not list devices: ' + (data.error || 'unknown'), 'error');
+        }
+        await loadConnections();
+      } catch (error) {
+        showToast('List devices failed: ' + error.message, 'error');
+        await loadConnections();
+      } finally {
+        listEchoDevicesBtn.disabled = false;
+      }
+    }
+
+    async function testNtfy() {
+      testNtfyBtn.disabled = true;
+      try {
+        await fetchJson('/notify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: 'MiLumo test',
+            message: 'Test notification from Connections panel',
+            priority: 'default',
+            tags: ['milumo', 'test']
+          })
+        });
+        showToast('Notification sent (check ntfy)', 'success');
+      } catch (error) {
+        showToast('Notify failed: ' + error.message, 'error');
+      } finally {
+        testNtfyBtn.disabled = false;
+      }
+    }
+
+    if (refreshConnectionsBtn) refreshConnectionsBtn.addEventListener('click', () => loadConnections().catch(() => {}));
+    if (runHealthCheckBtn) runHealthCheckBtn.addEventListener('click', runHealthCheck);
+    if (copyDiagnosticsBtn) copyDiagnosticsBtn.addEventListener('click', copyDiagnostics);
+    if (startTtsRenewBtn) startTtsRenewBtn.addEventListener('click', startTtsRenewal);
+    if (testTtsBtn) testTtsBtn.addEventListener('click', testTts);
+    if (listEchoDevicesBtn) listEchoDevicesBtn.addEventListener('click', listEchoDevices);
+    if (testNtfyBtn) testNtfyBtn.addEventListener('click', testNtfy);
+    if (copyLanIpBtn) {
+      copyLanIpBtn.addEventListener('click', () => {
+        const ip = lastNetworkInfo && lastNetworkInfo.lan_ip;
+        copyText(ip, 'LAN IP copied: ' + ip);
+      });
+    }
+    if (copyAdminIpUrlBtn) {
+      copyAdminIpUrlBtn.addEventListener('click', () => {
+        const url = (lastNetworkInfo && lastNetworkInfo.admin_url_ip)
+          || (lastNetworkInfo && lastNetworkInfo.lan_ip
+            ? ('http://' + lastNetworkInfo.lan_ip + ':8081/')
+            : '');
+        copyText(url, 'Admin URL copied');
+      });
+    }
+
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) {
         loadAllDevices();
+        loadConnections().catch(() => {});
       }
     });
 
     updateFavoritesFilterButton();
     loadAllDevices();
     loadMp3List();
+    loadAutomations();
+    loadConnections().catch(() => {});
   </script>
 </body>
 </html>

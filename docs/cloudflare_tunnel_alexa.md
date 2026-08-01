@@ -24,6 +24,16 @@ credentials-file: /home/pi/.cloudflared/<TUNNEL-UUID>.json
 
 ingress:
   - hostname: alexaapi.gic.mx
+    path: ^/alexa(/|$)
+    service: http://localhost:8081
+  - hostname: alexaapi.gic.mx
+    path: ^/oauth(/|$)
+    service: http://localhost:8081
+  - hostname: alexaapi.gic.mx
+    path: ^/mercadolibre/(callback|notifications)$
+    service: http://localhost:8081
+  - hostname: alexaapi.gic.mx
+    path: ^/tm/[^/]+(/|$)
     service: http://localhost:8081
   - service: http_status:404
 ```
@@ -33,9 +43,11 @@ ingress:
 Once the tunnel is up, verify:
 
 - `https://alexaapi.gic.mx/health`
-- `https://alexaapi.gic.mx/status`
 - `https://alexaapi.gic.mx/alexa/smarthome/health`
 - `https://alexaapi.gic.mx/oauth/health`
+- `https://alexaapi.gic.mx/mercadolibre/callback`
+
+`/status` is intentionally LAN-only and requires a management token.
 
 ## Alexa Skill Endpoint
 

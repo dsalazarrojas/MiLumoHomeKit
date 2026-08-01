@@ -55,21 +55,54 @@ class HueClient:
         # Load existing configuration
         self._load_config()
 
-        # If a saved IP is stale after a Wi-Fi/router change, fall back to discovery.
+        # If a saved/provided IP is temporarily unreachable (common with old bridges),
+        # try rediscovery once, then fall back to the saved credentials for best-effort
+        # use. Do not raise here just because a single probe timed out — callers can
+        # still start Alexa/HomeKit and retry Hue operations at runtime.
+        reachable = False
         if self.bridge_ip and self.username:
             self.base_url = f"http://{self.bridge_ip}/api/{self.username}"
-            if not self.test_connection():
+            if self.test_connection():
+                reachable = True
+            else:
+                saved_ip = self.bridge_ip
+                saved_username = self.username
                 if self._explicit_bridge_ip:
-                    raise HueDiscoveryError(
-                        f"Provided Hue Bridge IP {self.bridge_ip} is not reachable"
+                    logger.warning(
+                        f"Provided Hue Bridge IP {saved_ip} is not reachable right now; "
+                        "keeping it for best-effort use"
                     )
-                logger.warning(
-                    f"Saved Hue Bridge IP {self.bridge_ip} is not reachable, attempting rediscovery"
-                )
-                self.bridge_ip = None
-                self.base_url = None
+                else:
+                    logger.warning(
+                        f"Saved Hue Bridge IP {saved_ip} is not reachable, attempting rediscovery"
+                    )
+                    try:
+                        self.bridge_ip = None
+                        self.base_url = None
+                        self.discover_bridge()
+                        self.username = saved_username
+                        self.base_url = f"http://{self.bridge_ip}/api/{self.username}"
+                        if self.test_connection():
+                            reachable = True
+                            self._save_config()
+                        else:
+                            logger.warning(
+                                "Rediscovered Hue Bridge still not responding; "
+                                f"falling back to saved IP {saved_ip}"
+                            )
+                            self.bridge_ip = saved_ip
+                            self.username = saved_username
+                            self.base_url = f"http://{self.bridge_ip}/api/{self.username}"
+                    except HueDiscoveryError as exc:
+                        logger.warning(
+                            f"Hue rediscovery failed ({exc}); "
+                            f"falling back to saved IP {saved_ip} for best-effort use"
+                        )
+                        self.bridge_ip = saved_ip
+                        self.username = saved_username
+                        self.base_url = f"http://{self.bridge_ip}/api/{self.username}"
         
-        # Discover bridge if needed
+        # Discover bridge if needed (first-time setup only — no saved IP)
         if not self.bridge_ip:
             logger.info("Discovering Hue Bridge...")
             self.discover_bridge()
@@ -82,7 +115,13 @@ class HueClient:
             self._save_config()
         
         self.base_url = f"http://{self.bridge_ip}/api/{self.username}"
-        logger.info(f"Connected to Hue Bridge at {self.bridge_ip} with user {self.username}")
+        if reachable or self.test_connection():
+            logger.info(f"Connected to Hue Bridge at {self.bridge_ip} with user {self.username}")
+        else:
+            logger.warning(
+                f"Hue Bridge at {self.bridge_ip} configured but not responding; "
+                "operations will retry at runtime"
+            )
     
     def _load_config(self) -> None:
         """Load configuration from file."""

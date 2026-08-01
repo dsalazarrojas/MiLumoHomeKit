@@ -120,11 +120,10 @@ $RECYCLE_BIN/
 .env.production
 .env.development
 
-# Test files
-test_*.py
-*_test.py
-tests/
-test/
+# Test artifacts
+.pytest_cache/
+/test_*.py
+/*_test.py
 
 # Documentation builds
 docs/_build/
@@ -138,3 +137,10 @@ coverage.xml
 *.cover
 .hypothesis/
 .pytest_cache/
+
+# Alexa TTS session cookie (never commit)
+scripts/alexa-tts/.alexa-cookie.json
+config/alexa_tts_cookie.json
+config/backups/
+config/alexa_tts.json
+scripts/alexa-tts/node_modules/

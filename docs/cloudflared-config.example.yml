@@ -3,5 +3,15 @@ credentials-file: /home/pi/.cloudflared/<TUNNEL-UUID>.json
 
 ingress:
   - hostname: alexaapi.gic.mx
+    path: ^/alexa(/|$)
+    service: http://localhost:8081
+  - hostname: alexaapi.gic.mx
+    path: ^/oauth(/|$)
+    service: http://localhost:8081
+  - hostname: alexaapi.gic.mx
+    path: ^/mercadolibre/(callback|notifications)$
+    service: http://localhost:8081
+  - hostname: alexaapi.gic.mx
+    path: ^/tm/[^/]+(/|$)
     service: http://localhost:8081
   - service: http_status:404

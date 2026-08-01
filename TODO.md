@@ -1,4 +1,26 @@
-# MiLumoHomeKit Alexa Integration - Development TODO
+# MiLumoHomeKit Delivery TODO
+
+## Current implementation status (July 2026)
+
+- [x] Local Hue, HomeKit, URL/webhook, audio and mixed-group control.
+- [x] Generic Alexa PowerController discovery for configured MiLumo devices and groups.
+- [x] VLC HTTP driver (idempotent play/pause plus state readback).
+- [x] ShutdownScheduler default-action driver.
+- [x] Management API bearer-token guard and loopback-only default binding.
+- [ ] Configure `MILUMO_MANAGEMENT_TOKEN` on the Pi and restrict the Cloudflare tunnel to `/alexa/*` and `/oauth/*`.
+- [ ] Enter each machine's local ShutdownScheduler default-action URL and test it with a non-critical action first.
+- [ ] Configure VLC HTTP password and verify the host firewall only accepts the Pi.
+- [ ] Add CI to execute the committed `tests/` suite on supported Python versions.
+- [ ] Add an audit/event log and bounded parallel group execution with per-member outcome reporting.
+- [x] Add authenticated diagnostics and a local audit log for device commands.
+- [x] Add a companion-app setup checklist backed by bridge diagnostics.
+- [x] Restore Python regression CI.
+- [ ] Add first-class VLC/ShutdownScheduler device editors to the companion app (the bridge supports both drivers now; app editing still uses the existing generic REST editor).
+- [ ] Add actionable notifications after a verified shutdown endpoint contract is available.
+
+---
+
+# Historical Alexa Integration TODO
 
 ## 🎯 Project Goal
 Extend MiLumoHomeKit to control Alexa-managed devices alongside Philips Hue lights through voice commands played via MP3 files, with a REST API for management.

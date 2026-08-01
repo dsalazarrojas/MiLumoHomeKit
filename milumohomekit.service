@@ -4,10 +4,14 @@ After=network.target
 
 [Service]
 Type=simple
-User=pi
-WorkingDirectory=/home/pi/MiLumoHomeKit
-EnvironmentFile=-/home/pi/MiLumoHomeKit/config/milumo.env
-ExecStart=/home/pi/.local/bin/uv run main.py --api-port 8081
+User=danielsalazar
+WorkingDirectory=/home/danielsalazar/MiLumoHomeKit
+EnvironmentFile=-/home/danielsalazar/MiLumoHomeKit/config/milumo.env
+# Node (Alexa TTS) and uv live under ~/.local; systemd PATH is otherwise minimal.
+Environment=PATH=/home/danielsalazar/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONIOENCODING=utf-8
+Environment=PYTHONUTF8=1
+ExecStart=/home/danielsalazar/.local/bin/uv run --no-sync main.py --api-port 8081
 Restart=always
 RestartSec=10
 Environment=UV_LINK_MODE=copy

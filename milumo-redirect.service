@@ -1,0 +1,14 @@
+[Unit]
+Description=MiLumo hostname redirect to the local web UI
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/home/pi/MiLumoHomeKit
+ExecStart=/usr/bin/python3 /home/pi/MiLumoHomeKit/scripts/milumo_redirect.py --target-host raspberrypi.local --target-port 8081
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
